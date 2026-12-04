@@ -13,6 +13,8 @@
 #   pytest test_mask_mod.py                            # Run all tests
 
 import math
+import os
+from functools import partial
 from unittest import mock
 
 import pytest
@@ -22,16 +24,28 @@ import cutlass.cute as cute
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 import torch.nn.functional as F
 
-from flash_attn.cute.interface import _flash_attn_fwd, _flash_attn_bwd, flash_attn_func
+from flash_attn.cute.interface import (
+    _flash_attn_fwd,
+    _flash_attn_bwd,
+    flash_attn_func,
+    flash_attn_varlen_func,
+)
 from flash_attn.cute.block_sparsity import (
     BlockSparseTensorsTorch,
     fast_sampling,
-    normalize_block_sparse_config,
+    normalize_block_sparse_config_bwd,
     compute_dq_write_order,
     compute_dq_write_order_from_block_mask,
 )
 from flash_attn.cute.cache_utils import get_jit_cache
+from flash_attn.cute.config import (
+    BwdHeuristicInputs,
+    bwd_kv_subtile_factor,
+    config_kv_subtile_factor,
+    select_bwd_config,
+)
 from flash_attn.cute.compute_block_sparsity import compute_block_sparsity
+from flash_attn.cute.testing import is_fake_mode, maybe_fake_tensor_mode
 from flash_attn.cute import utils
 from mask_mod_definitions import (
     get_mask_pair,
@@ -41,6 +55,7 @@ from mask_mod_definitions import (
     make_packed_mask_aux_tensor,
 )
 COMPUTE_CAPABILITY = torch.cuda.get_device_capability()[0]
+USE_FAKE_TENSOR = os.getenv("FLASH_ATTENTION_FAKE_TENSOR", "0") == "1"
 
 
 @cute.jit
@@ -174,6 +189,9 @@ def assert_bwd_matches_reference(
 
     bwd_rtol = 2
     bwd_atol_floor = 1e-5 if min_seqlen >= 64 else 3e-5
+    if dk_cute.shape[-1] >= 256:
+        # dPsum from the bf16-rounded O: the residual dS grows with the head dim
+        bwd_atol_floor *= 2
     dq_atol = max(bwd_atol_floor, 2 * (dq_ref_fp32 + 0.3 - 0.3 - dq_ref_fp32).abs().max().item())
     dk_atol = max(bwd_atol_floor, 2 * (dk_ref_fp32 + 0.3 - 0.3 - dk_ref_fp32).abs().max().item())
     dv_atol = max(bwd_atol_floor, 2 * (dv_ref_fp32 + 0.3 - 0.3 - dv_ref_fp32).abs().max().item())
@@ -757,7 +775,7 @@ def test_single_doc_bwd_minimal():
 @pytest.mark.parametrize("seqlen_q,seqlen_k", SEQLEN_PAIRS_COMPREHENSIVE)
 @pytest.mark.parametrize("nheads", [16])
 @pytest.mark.parametrize("kv_mode", ["mha", "gqa", "mqa"])
-@pytest.mark.parametrize("headdim", [128])
+@pytest.mark.parametrize("headdim", [128, 256])
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("use_block_sparsity", [True, False])
 @pytest.mark.parametrize(
@@ -798,7 +816,7 @@ def test_static_masks(
 @pytest.mark.parametrize("seqlen_q,seqlen_k", SEQLEN_PAIRS_SMOKE)
 @pytest.mark.parametrize("nheads", [16])
 @pytest.mark.parametrize("kv_mode", ["mha", "gqa"])
-@pytest.mark.parametrize("headdim", [128])
+@pytest.mark.parametrize("headdim", [128, 256])
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("use_block_sparsity", [True, False])
 @pytest.mark.parametrize(
@@ -964,6 +982,143 @@ def test_cute_mask_mod_vectorized(
         )
 
 
+@cute.jit
+def even_key_mask(batch, head, q_idx, kv_idx, seqlen_info, aux_tensors):
+    return kv_idx % 2 == 0
+
+
+@cute.jit
+def record_sparse_mask_keys(batch, head, q_idx, kv_idx, seqlen_info, aux_tensors):
+    if q_idx[0] == 0:
+        utils.atomic_add_i32(1, utils.elem_pointer(aux_tensors[0], kv_idx[0]))
+    return kv_idx >= 0
+
+
+@pytest.mark.parametrize("used_k", [129, 0])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_sparse_mask_callback_respects_used_keys(used_k):
+    if COMPUTE_CAPABILITY not in (8, 12):
+        pytest.skip("SM80/SM120 forward kernel")
+    q = torch.zeros(1, 128, 1, 64, device="cuda", dtype=torch.float16)
+    k = torch.zeros(4, 64, 1, 64, device="cuda", dtype=q.dtype)
+    v = torch.ones_like(k)
+    index = partial(torch.tensor, device="cuda", dtype=torch.int32)
+    sparse = BlockSparseTensorsTorch(
+        mask_block_cnt=index([[[1]]]), mask_block_idx=index([[[[1]]]]), block_size=(128, 128),
+    )
+    # The selected block spans keys 128..255, but only key 128 can be valid.
+    visited = torch.zeros(256, device="cuda", dtype=torch.int32)
+    out, lse, *_ = _flash_attn_fwd(
+        q, k, v, page_table=index([[0, 1, 2, 3]]), seqused_k=index([used_k]),
+        block_sparse_tensors=sparse, mask_mod=record_sparse_mask_keys, aux_tensors=[visited],
+        tile_mn=(128, 64), return_lse=True,
+    )
+    if not is_fake_mode():
+        assert visited.nonzero().flatten().tolist() == ([128] if used_k else [])
+        torch.testing.assert_close(out, torch.full_like(out, 1 if used_k else 0), rtol=0, atol=0)
+        torch.testing.assert_close(lse, torch.full_like(lse, 0 if used_k else -torch.inf), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("paged", [False, True], ids=["packed-heads", "paged-per-head"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_sm80_sparse_attention_skips_blocks(paged):
+    if COMPUTE_CAPABILITY not in (8, 12):
+        pytest.skip("SM80/SM120 forward kernel")
+    torch.manual_seed(42)
+    qlen, klen, capacity, dim = 529, 427, 448, 64
+    q = torch.randn((1, qlen, 2, dim), dtype=torch.float16, device="cuda")
+    k, v = torch.randn((2, 1, capacity, 1, dim), dtype=q.dtype, device=q.device)
+    indices = partial(torch.tensor, dtype=torch.int32, device=q.device)
+    # Full blocks bypass mask_mod. Only their indices, not counts, vary by head when paged.
+    full_indices = [[[3], [0], [0]]]
+    if paged:
+        full_indices.append([[3], [1], [0]])
+    sparse = BlockSparseTensorsTorch(
+        mask_block_cnt=indices([[[2, 0, 0]]]),
+        mask_block_idx=indices([[[[2, 0], [0, 0], [0, 0]]]]),
+        full_block_cnt=indices([[[1, 1, 0]]]),
+        full_block_idx=indices([full_indices]),
+        block_size=(256, 128),
+    )
+    qi = torch.arange(qlen, device=q.device)[:, None]
+    ki = torch.arange(klen, device=q.device)[None, :]
+    second_block = torch.arange(2, device=q.device)[:, None, None] if paged else 0
+    visible = ((qi < 256) & ((ki >= 384) | ((ki // 128 != 1) & (ki % 2 == 0)))) | (
+        (qi >= 256) & (qi < 512) & (ki // 128 == second_block)
+    )
+    scores = (q[0].transpose(0, 1).float() @ k[0, :klen, 0].float().T) / math.sqrt(dim)
+    scores = scores.masked_fill(~visible, -torch.inf)
+    out_ref = (scores.softmax(-1).nan_to_num() @ v[0, :klen, 0].float()).transpose(0, 1)
+    lse_ref = scores.logsumexp(-1)
+    v[:, klen:] = torch.nan
+    page_table = None
+    if paged:
+        page_size = 16
+        perm = torch.randperm(capacity // page_size, device=q.device)
+        k, v = [x.reshape(-1, page_size, 1, dim)[perm] for x in (k, v)]
+        page_table = perm.argsort().int()[None]
+    out, lse = flash_attn_varlen_func(
+        q, k, v, page_table=page_table, seqused_k=indices([klen]), block_sparse_tensors=sparse,
+        mask_mod=even_key_mask, return_lse=True,
+    )
+    if is_fake_mode():
+        return
+    torch.testing.assert_close(out[0].float(), out_ref, rtol=1e-3, atol=3e-4)
+    torch.testing.assert_close(lse[0], lse_ref, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("attention", [flash_attn_func, flash_attn_varlen_func])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_sm80_sparse_backward_rejected(attention):
+    if COMPUTE_CAPABILITY not in (8, 12):
+        pytest.skip("SM80/SM120 forward kernel")
+    q = torch.zeros((1, 32, 1, 64), device="cuda", dtype=torch.float16, requires_grad=True)
+    k = torch.zeros_like(q)
+    v = torch.ones_like(q)
+    counts = torch.ones((1, 1, 1), device=q.device, dtype=torch.int32)
+    sparse = BlockSparseTensorsTorch(
+        mask_block_cnt=counts, mask_block_idx=torch.zeros_like(counts[..., None]),
+        block_size=(128, 128),
+    )
+    with torch.no_grad():
+        inference, _ = attention(q, k, v, block_sparse_tensors=sparse)
+    out, _ = attention(q, k, v, block_sparse_tensors=sparse)
+    with pytest.raises(NotImplementedError, match="block sparsity supports forward only"):
+        out.sum().backward()
+    if not is_fake_mode():
+        torch.testing.assert_close(inference, v)
+
+
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_sm80_sparse_varlen_batch_offsets():
+    if COMPUTE_CAPABILITY not in (8, 12):
+        pytest.skip("SM80/SM120 forward kernel")
+    torch.manual_seed(43)
+    indices = partial(torch.tensor, dtype=torch.int32, device="cuda")
+
+    q = torch.zeros((73 + 139, 1, 64), dtype=torch.float16, device="cuda")
+    k = q.new_zeros((55 + 257, 1, 64))
+    v = torch.randn_like(k)
+    sparse = BlockSparseTensorsTorch(
+        mask_block_cnt=indices([[1, 1, 1]]),
+        mask_block_idx=indices([[0, 4, 0, 0, 0, 0, 2, 0, 0, 0, 0]]),
+        cu_total_m_blocks=indices([0, 1, 3]),
+        cu_block_idx_offsets=indices([0, 1, 11]),
+    )
+    out, lse = flash_attn_varlen_func(
+        q, k, v, cu_seqlens_q=indices([0, 73, 212]), cu_seqlens_k=indices([0, 55, 312]),
+        block_sparse_tensors=sparse, return_lse=True,
+    )
+    if is_fake_mode():
+        return
+    # Zero logits give uniform attention over precisely the selected logical tokens.
+    groups = ((slice(0, 73), v[:55]), (slice(73, 201), v[-1:]), (slice(201, 212), v[183:247]))
+    for q_rows, v_rows in groups:
+        expected = v_rows.float().mean(0).expand_as(out[q_rows])
+        torch.testing.assert_close(out[q_rows].float(), expected, rtol=6e-4, atol=1e-6)
+        torch.testing.assert_close(lse[0, q_rows], torch.full_like(lse[0, q_rows], math.log(len(v_rows))))
+
+
 def test_sm100_block_sparse_sink_all_masked():
     """Block-sparse regression for the sink path"""
     if torch.cuda.get_device_capability()[0] != 10:
@@ -999,7 +1154,6 @@ def test_sm100_block_sparse_sink_all_masked():
         window_size_right=None,
         learnable_sink=learnable_sink,
         tile_mn=(128, 128),
-        num_threads=384,
         pack_gqa=False,
         block_sparse_tensors=sparse,
         return_lse=True,
@@ -1007,6 +1161,261 @@ def test_sm100_block_sparse_sink_all_masked():
     # Fully masked tile ⇒ probability mass sits entirely on the sink, so LSE equals sink logit.
     expected = learnable_sink.float()[None, :, None].expand_as(lse)
     assert torch.allclose(lse, expected, atol=0.0, rtol=0.0)
+
+
+def test_sm100_block_sparse_empty_tile_writes_real_zeros():
+    """Regression for #2906: an empty block-sparse Q tile must write real zeros,
+    not scale unread TMEM residue (0.0 * inf = NaN)."""
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100-only test")
+    device = "cuda"
+    dtype = torch.bfloat16
+    batch_size, nheads, headdim = 2, 16, 128
+    tile_m, tile_n = 128, 128
+    sparse_tile_m = 2 * tile_m  # SM100 block-sparse metadata is 2-CTA-grouped
+    num_m_groups = 32
+    seqlen_q = num_m_groups * sparse_tile_m
+    seqlen_k = tile_n
+
+    torch.manual_seed(0)
+    q = torch.randn(batch_size, seqlen_q, nheads, headdim, dtype=dtype, device=device)
+    # K == 0 ⇒ uniform attention; V at bf16-max then overflows the O accumulator.
+    k = torch.zeros(batch_size, seqlen_k, nheads, headdim, dtype=dtype, device=device)
+    v = torch.full(
+        (batch_size, seqlen_k, nheads, headdim),
+        torch.finfo(torch.bfloat16).max,
+        dtype=dtype,
+        device=device,
+    )
+
+    full_cnt = torch.zeros((batch_size, nheads, num_m_groups), dtype=torch.int32, device=device)
+    full_idx = torch.zeros((batch_size, nheads, num_m_groups, 1), dtype=torch.int32, device=device)
+    mask_cnt = torch.zeros_like(full_cnt)
+    mask_idx = torch.zeros_like(full_idx)
+    full_cnt[:, :, 0] = 1  # only the first Q tile of each (batch, head) is live
+
+    sparse = BlockSparseTensorsTorch(
+        mask_block_cnt=mask_cnt,
+        mask_block_idx=mask_idx,
+        full_block_cnt=full_cnt,
+        full_block_idx=full_idx,
+        block_size=(sparse_tile_m, tile_n),
+    )
+    out, *_ = _flash_attn_fwd(
+        q=q,
+        k=k,
+        v=v,
+        softmax_scale=1.0 / math.sqrt(headdim),
+        causal=False,
+        window_size_left=None,
+        window_size_right=None,
+        learnable_sink=None,
+        tile_mn=(tile_m, tile_n),
+        pack_gqa=False,
+        block_sparse_tensors=sparse,
+    )
+    empty = out[:, sparse_tile_m:]
+    assert torch.equal(empty, torch.zeros_like(empty)), (
+        "empty block-sparse tile must write real zeros, not NaN leaked from a "
+        "reused tcgen05 buffer"
+    )
+
+
+@pytest.mark.parametrize(
+    "sparse_block_size_kv,expected_factor,expected_2cta",
+    [
+        (None, 1, True),
+        (128, 1, False),
+        (256, 2, True),
+        (384, 3, False),
+        (512, 4, True),
+    ],
+)
+def test_sm100_block_sparse_bwd_kv_subtile_selects_cta_policy(
+    sparse_block_size_kv, expected_factor, expected_2cta
+):
+    inputs = BwdHeuristicInputs(
+        device_arch=100, head_dim=128, head_dim_v=128, num_heads=4, num_heads_kv=4,
+        dtype="torch.bfloat16", use_block_sparsity=sparse_block_size_kv is not None,
+        sparse_block_size_q=None if sparse_block_size_kv is None else 256,
+        sparse_block_size_kv=sparse_block_size_kv,
+    )
+    config = select_bwd_config(inputs)
+
+    assert config.tile_n == 128
+    assert config_kv_subtile_factor(config, inputs) == expected_factor
+    assert config.use_2cta_instrs is expected_2cta
+
+
+def test_sm100_block_sparse_bwd_kv_subtile_rejects_non_multiple():
+    with pytest.raises(ValueError, match=r"multiple of tile_n=128; got 192"):
+        bwd_kv_subtile_factor(192, 128)
+
+
+def test_block_sparse_bwd_normalize_accepts_odd_kv_subtile_for_1cta():
+    tensors = BlockSparseTensorsTorch(
+        mask_block_cnt=torch.zeros((1, 1, 1), device="cuda", dtype=torch.int32),
+        mask_block_idx=torch.zeros((1, 1, 1, 1), device="cuda", dtype=torch.int32),
+        block_size=(256, 384),
+    )
+    normalized, _ = normalize_block_sparse_config_bwd(
+        tensors,
+        batch_size=1,
+        num_head=1,
+        seqlen_q=256,
+        seqlen_k=384,
+        block_size=(128, 128),
+        q_subtile_factor=2,
+        kv_subtile_factor=3,
+    )
+
+    assert normalized.block_size == (256, 384)
+
+
+@pytest.mark.skipif(COMPUTE_CAPABILITY != 10, reason="SM100-only test")
+@pytest.mark.parametrize(
+    "headdim,headdim_v,seqlen_q,seqlen_k,sparse_tile_m,sparse_tile_n,expected_use_2cta",
+    [
+        (128, 128, 384, 768, 256, 384, False),
+        (128, 128, 384, 768, 256, 512, True),
+        (192, 128, 384, 384, 256, 256, True),
+        (192, 128, 1024, 1024, 512, 512, True),
+    ],
+)
+def test_sm100_block_sparse_bwd_kv_subtile_actual_kernel(
+    headdim,
+    headdim_v,
+    seqlen_q,
+    seqlen_k,
+    sparse_tile_m,
+    sparse_tile_n,
+    expected_use_2cta,
+):
+    from flash_attn.cute import flash_bwd_sm100
+
+    torch.manual_seed(124)
+    batch_size = 1
+    nheads = 1
+    dtype = torch.bfloat16
+    tile_m = 128
+    tile_n = 128
+
+    mask_mod_cute, mask_mod_flex = get_mask_pair(
+        "causal", seqlen_q=seqlen_q, seqlen_k=seqlen_k, window_size=None
+    )
+    tensors = create_tensors(
+        batch_size, seqlen_q, seqlen_k, nheads, nheads, headdim, headdim_v, dtype
+    )
+    block_sparse_mask_fwd, block_sparse_mask_bwd, block_mask = _build_block_sparse_masks_for_bwd(
+        mask_mod_flex=mask_mod_flex,
+        batch_size=batch_size,
+        nheads=nheads,
+        seqlen_q=seqlen_q,
+        seqlen_k=seqlen_k,
+        tile_m=tile_m,
+        tile_n=tile_n,
+        spt=False,
+        sparse_tile_m=sparse_tile_m,
+        sparse_tile_n=sparse_tile_n,
+        return_block_mask=True,
+    )
+
+    out_cute, lse_cute, *_ = _flash_attn_fwd(
+        q=tensors["q"],
+        k=tensors["k"],
+        v=tensors["v"],
+        out=tensors["out"],
+        lse=tensors["lse"],
+        cu_seqlens_q=None,
+        cu_seqlens_k=None,
+        seqused_q=None,
+        seqused_k=None,
+        page_table=None,
+        softmax_scale=1.0 / math.sqrt(headdim),
+        causal=False,
+        softcap=None,
+        window_size_left=None,
+        window_size_right=None,
+        learnable_sink=None,
+        tile_mn=(tile_m, tile_n),
+        pack_gqa=False,
+        _arch=None,
+        score_mod=None,
+        mask_mod=mask_mod_cute,
+        block_sparse_tensors=block_sparse_mask_fwd,
+        return_lse=True,
+    )
+    grad_out = torch.randn_like(out_cute)
+    observed = {}
+    original_init = flash_bwd_sm100.FlashAttentionBackwardSm100.__init__
+
+    def wrapped_init(self, *args, **kwargs):
+        observed["use_2cta_instrs"] = kwargs.get("use_2cta_instrs")
+        observed["kernel_q_subtile_factor"] = kwargs.get("q_subtile_factor")
+        observed["kernel_kv_subtile_factor"] = kwargs.get("kv_subtile_factor")
+        return original_init(self, *args, **kwargs)
+
+    def wrapped_normalize(*args, **kwargs):
+        observed["q_subtile_factor"] = kwargs.get("q_subtile_factor")
+        observed["kv_subtile_factor"] = kwargs.get("kv_subtile_factor")
+        return normalize_block_sparse_config_bwd(*args, **kwargs)
+
+    compile_cache = _flash_attn_bwd.compile_cache
+    _flash_attn_bwd.compile_cache = get_jit_cache("test_mask_mod.kv_subtile_bwd")
+    try:
+        with (
+            mock.patch.object(flash_bwd_sm100.FlashAttentionBackwardSm100, "__init__", wrapped_init),
+            mock.patch(
+                "flash_attn.cute.interface.normalize_block_sparse_config_bwd",
+                side_effect=wrapped_normalize,
+            ),
+        ):
+            dq_cute, dk_cute, dv_cute = run_cute_mask_bwd(
+                tensors["q"],
+                tensors["k"],
+                tensors["v"],
+                out_cute,
+                lse_cute,
+                grad_out,
+                mask_mod_cute,
+                block_sparse_mask_bwd=block_sparse_mask_bwd,
+                tile_m=tile_m,
+                tile_n=tile_n,
+            )
+    finally:
+        _flash_attn_bwd.compile_cache.clear()
+        _flash_attn_bwd.compile_cache = compile_cache
+
+    expected_q_subtile_factor = sparse_tile_m // tile_m
+    expected_kv_subtile_factor = sparse_tile_n // tile_n
+    assert observed == {
+        "kernel_q_subtile_factor": expected_q_subtile_factor,
+        "kernel_kv_subtile_factor": expected_kv_subtile_factor,
+        "q_subtile_factor": expected_q_subtile_factor,
+        "kv_subtile_factor": expected_kv_subtile_factor,
+        "use_2cta_instrs": expected_use_2cta,
+    }
+    out_ref_fp32, dq_ref_fp32, dk_ref_fp32, dv_ref_fp32 = run_flex_reference_bwd(
+        tensors["q"], tensors["k"], tensors["v"], block_mask, grad_out, dtype=torch.float32
+    )
+    out_pt, dq_pt, dk_pt, dv_pt = run_flex_reference_bwd(
+        tensors["q"], tensors["k"], tensors["v"], block_mask, grad_out
+    )
+
+    assert_fwd_matches_reference(out_cute, out_ref_fp32, out_pt)
+    assert_bwd_matches_reference(
+        dq_cute,
+        dk_cute,
+        dv_cute,
+        dq_ref_fp32,
+        dk_ref_fp32,
+        dv_ref_fp32,
+        dq_pt,
+        dk_pt,
+        dv_pt,
+        dtype,
+        min(seqlen_q, seqlen_k),
+    )
 
 
 @pytest.mark.skipif(COMPUTE_CAPABILITY != 10, reason="SM100-only test")
@@ -1018,7 +1427,7 @@ def test_sm100_block_sparse_q_stage1():
     original_init = flash_fwd_sm100.FlashAttentionForwardSm100.__init__
 
     def wrapped_init(self, *args, **kwargs):
-        observed["q_stage"] = kwargs.get("q_stage")
+        observed["q_stage"] = kwargs["config"].q_stage
         return original_init(self, *args, **kwargs)
 
     with mock.patch.object(
@@ -1149,6 +1558,81 @@ def test_sm100_block_sparse_coarse_blocks():
 
 
 @pytest.mark.skipif(COMPUTE_CAPABILITY != 10, reason="SM100-only test")
+@pytest.mark.parametrize("headdim", [128, 192])
+def test_sm100_block_sparse_coarse_kv_masks_tail_subtiles(headdim):
+    """Exercise ragged coarse-KV blocks whose expanded physical subtiles include K padding."""
+    torch.manual_seed(13005)
+    seqlen_q = 257
+    seqlen_k = 513
+    nheads = 1
+    headdim_v = 128
+    dtype = torch.bfloat16
+    tile_m = 128
+    tile_n = 128
+    sparse_tile_m = 256
+    sparse_tile_n = 256
+    batch_size = 1
+
+    mask_mod_cute, mask_mod_flex = get_mask_pair(
+        "mini_causal", seqlen_q=seqlen_q, seqlen_k=seqlen_k, window_size=None
+    )
+    tensors = create_tensors(
+        batch_size, seqlen_q, seqlen_k, nheads, nheads, headdim, headdim_v, dtype
+    )
+
+    bm = create_block_mask(
+        mask_mod_flex,
+        batch_size,
+        nheads,
+        seqlen_q,
+        seqlen_k,
+        device="cuda",
+        BLOCK_SIZE=(sparse_tile_m, sparse_tile_n),
+    )
+    (
+        _seq_q,
+        _seq_k,
+        kv_mask_cnt,
+        kv_mask_idx,
+        full_kv_cnt,
+        full_kv_idx,
+        *_,
+    ) = bm.as_tuple()
+
+    block_sparse_mask_fwd = BlockSparseTensorsTorch(
+        mask_block_cnt=kv_mask_cnt,
+        mask_block_idx=kv_mask_idx,
+        full_block_cnt=full_kv_cnt,
+        full_block_idx=full_kv_idx,
+        block_size=(sparse_tile_m, sparse_tile_n),
+    )
+
+    out_cute, _, *_ = _flash_attn_fwd(
+        q=tensors["q"],
+        k=tensors["k"],
+        v=tensors["v"],
+        out=tensors["out"],
+        lse=tensors["lse"],
+        softmax_scale=1.0 / math.sqrt(headdim),
+        causal=False,
+        tile_mn=(tile_m, tile_n),
+        pack_gqa=False,
+        mask_mod=mask_mod_cute,
+        block_sparse_tensors=block_sparse_mask_fwd,
+        return_lse=True,
+    )
+    out_ref_fp32 = compute_reference_flex_attn(
+        {name: tensor.float() for name, tensor in tensors.items()},
+        mask_mod_flex,
+        (sparse_tile_m, sparse_tile_n),
+    )
+    out_ref = compute_reference_flex_attn(
+        tensors, mask_mod_flex, (sparse_tile_m, sparse_tile_n)
+    )
+    assert_fwd_matches_reference(out_cute, out_ref_fp32, out_ref)
+
+
+@pytest.mark.skipif(COMPUTE_CAPABILITY != 10, reason="SM100-only test")
 def test_sm100_block_sparse_coarse_blocks_mismatch():
     torch.manual_seed(0)
     seqlen_q = 1024
@@ -1195,41 +1679,31 @@ def test_sm100_block_sparse_coarse_blocks_mismatch():
         block_size=(sparse_tile_m, tile_n),
     )
 
-    observed = {}
-    original_normalize = normalize_block_sparse_config
-
-    def wrapped_normalize(*args, **kwargs):
-        normalized, pattern, q_subtile_factor = original_normalize(*args, **kwargs)
-        observed["q_subtile_factor"] = q_subtile_factor
-        return normalized, pattern, q_subtile_factor
-
-    with mock.patch("flash_attn.cute.interface.normalize_block_sparse_config", wrapped_normalize):
-        out_cute, _, *_ = _flash_attn_fwd(
-            q=tensors["q"],
-            k=tensors["k"],
-            v=tensors["v"],
-            out=tensors["out"],
-            lse=tensors["lse"],
-            cu_seqlens_q=None,
-            cu_seqlens_k=None,
-            seqused_q=None,
-            seqused_k=None,
-            page_table=None,
-            softmax_scale=1.0 / math.sqrt(headdim),
-            causal=False,
-            softcap=None,
-            window_size_left=None,
-            window_size_right=None,
-            learnable_sink=None,
-            tile_mn=(tile_m, tile_n),
-            pack_gqa=False,
-            _arch=None,
-            score_mod=None,
-            mask_mod=mask_mod_cute,
-            block_sparse_tensors=block_sparse_mask_fwd,
-            return_lse=True,
-        )
-    assert observed.get("q_subtile_factor") == 2
+    out_cute, _, *_ = _flash_attn_fwd(
+        q=tensors["q"],
+        k=tensors["k"],
+        v=tensors["v"],
+        out=tensors["out"],
+        lse=tensors["lse"],
+        cu_seqlens_q=None,
+        cu_seqlens_k=None,
+        seqused_q=None,
+        seqused_k=None,
+        page_table=None,
+        softmax_scale=1.0 / math.sqrt(headdim),
+        causal=False,
+        softcap=None,
+        window_size_left=None,
+        window_size_right=None,
+        learnable_sink=None,
+        tile_mn=(tile_m, tile_n),
+        pack_gqa=False,
+        _arch=None,
+        score_mod=None,
+        mask_mod=mask_mod_cute,
+        block_sparse_tensors=block_sparse_mask_fwd,
+        return_lse=True,
+    )
 
     tensors_fp32 = {
         k: v.float() if v.dtype in [torch.float16, torch.bfloat16] else v
@@ -1394,7 +1868,7 @@ def test_sm90_block_sparse_bwd_mismatched_q_block_granularity_error_message():
 
     with pytest.raises(
         ValueError,
-        match=r"Block sparsity expects sparse_block_size_q=",
+        match=r"sparse_block_size",
     ):
         _flash_attn_bwd(
             q=tensors["q"],
@@ -1615,6 +2089,120 @@ def test_sm90_block_sparse_explicit_192_block_size():
     )
 
 
+@pytest.mark.skipif(COMPUTE_CAPABILITY != 9, reason="SM90-only test")
+@pytest.mark.parametrize(
+    "headdim,block_size,check_bwd",
+    [
+        (64, (64, 128), False),  # sparse Q block smaller than the default tile_m
+        (64, (128, 64), False),  # sparse KV block smaller than the default tile_n
+        (128, (64, 128), True),
+        (128, (128, 112), False),
+        (192, (128, 96), True),  # default fwd tile_n=112, bwd tile_n=96
+        (256, (128, 64), True),  # default fwd tile_n=80, bwd tile_n=64
+        (256, (64, 64), True),
+    ],
+)
+def test_sm90_block_sparse_fwd_tile_fits_block_size(headdim, block_size, check_bwd):
+    """flash_attn_func takes no tile sizes, so the SM90 forward must pick a tile that
+    matches the block-sparse block size instead of rejecting it."""
+    _run_sm90_block_sparse_tile_fit(headdim, block_size, check_bwd)
+
+
+@pytest.mark.skipif(COMPUTE_CAPABILITY != 9, reason="SM90-only test")
+@pytest.mark.parametrize(
+    "headdim,block_size",
+    [
+        (64, (64, 128)),  # sparse Q block smaller than the default tile_m=128
+        (64, (128, 64)),  # sparse KV block smaller than the default tile_n=128
+        (64, (128, 96)),
+        (96, (128, 112)),
+        (128, (128, 80)),
+        (128, (64, 48)),
+        (192, (128, 64)),  # default tile_n=96
+        (192, (64, 32)),
+        (256, (128, 48)),  # default block-sparse tile_n=64
+        (256, (64, 32)),
+    ],
+)
+@pytest.mark.parametrize("use_mask_mod", [False, True])
+def test_sm90_block_sparse_bwd_tile_fits_block_size(headdim, block_size, use_mask_mod):
+    """Same as the forward test: the SM90 backward must fit its tile to the block-sparse
+    block size instead of rejecting it."""
+    _run_sm90_block_sparse_tile_fit(headdim, block_size, True, use_mask_mod)
+
+
+def _run_sm90_block_sparse_tile_fit(headdim, block_size, check_bwd, use_mask_mod=False):
+    torch.manual_seed(0)
+    batch_size, nheads, seqlen = 1, 4, 512
+    dtype = torch.bfloat16
+    block_q, block_kv = block_size
+
+    def block_causal(b, h, q_idx, kv_idx):
+        # Block-aligned: every block is fully kept or fully dropped, so no mask_mod is needed.
+        return (kv_idx // block_kv) * block_kv <= (q_idx // block_q) * block_q + block_q - 1
+
+    mask_mod_cute, mask_mod_flex = None, block_causal
+    if use_mask_mod:
+        # Partial diagonal blocks run mask_mod inside the kernel.
+        mask_mod_cute, mask_mod_flex = get_mask_pair("causal", seqlen_q=seqlen, seqlen_k=seqlen)
+    bm = create_block_mask(
+        mask_mod_flex, batch_size, nheads, seqlen, seqlen, device="cuda", BLOCK_SIZE=block_size
+    )
+    (
+        _seq_q,
+        _seq_k,
+        kv_mask_cnt,
+        kv_mask_idx,
+        full_kv_cnt,
+        full_kv_idx,
+        q_mask_cnt,
+        q_mask_idx,
+        full_q_cnt,
+        full_q_idx,
+        *_,
+    ) = bm.as_tuple()
+    block_sparse_fwd = BlockSparseTensorsTorch(
+        mask_block_cnt=kv_mask_cnt,
+        mask_block_idx=kv_mask_idx,
+        full_block_cnt=full_kv_cnt,
+        full_block_idx=full_kv_idx,
+        block_size=block_size,
+    )
+    block_sparse_bwd = BlockSparseTensorsTorch(
+        mask_block_cnt=q_mask_cnt,
+        mask_block_idx=q_mask_idx,
+        full_block_cnt=full_q_cnt,
+        full_block_idx=full_q_idx,
+        block_size=block_size,
+    )
+
+    q, k, v = [
+        torch.randn(batch_size, seqlen, nheads, headdim, device="cuda", dtype=dtype, requires_grad=True)
+        for _ in range(3)
+    ]
+    out, _ = flash_attn_func(
+        q,
+        k,
+        v,
+        softmax_scale=1.0 / math.sqrt(headdim),
+        mask_mod=mask_mod_cute,
+        block_sparse_tensors=block_sparse_fwd,
+        block_sparse_tensors_bwd=block_sparse_bwd,
+        return_lse=True,
+    )
+    grad_out = torch.randn_like(out)
+    out_ref, dq_ref, dk_ref, dv_ref = run_flex_reference_bwd(
+        q, k, v, bm, grad_out, dtype=torch.float32
+    )
+    out_pt, dq_pt, dk_pt, dv_pt = run_flex_reference_bwd(q, k, v, bm, grad_out)
+    assert_fwd_matches_reference(out, out_ref, out_pt)
+    if check_bwd:
+        dq, dk, dv = torch.autograd.grad(out, (q, k, v), grad_out)
+        assert_bwd_matches_reference(
+            dq, dk, dv, dq_ref, dk_ref, dv_ref, dq_pt, dk_pt, dv_pt, dtype, seqlen
+        )
+
+
 def test_gqa_block_sparse_broadcast_pattern_recompilation():
     """Test that different block sparse broadcast patterns trigger recompilation.
 
@@ -1781,7 +2369,7 @@ def test_gqa_expand_stride_zero_bug():
     pt_error = (out_ref - out_ref_fp32).abs().max().item()
     cute_error = (out_fwd - out_ref_fp32).abs().max().item()
 
-    print(f"\nGQA expand stride=0 test:")
+    print("\nGQA expand stride=0 test:")
     print(f"  Forward: kernel err={cute_error:.2e}, ref err={pt_error:.2e}, atol={fwd_atol:.2e}")
     assert cute_error <= rtol * pt_error + fwd_atol, (
         f"Forward error {cute_error:.2e} exceeds {rtol}x ref error {pt_error:.2e} + {fwd_atol:.2e}"
@@ -2036,8 +2624,12 @@ def _build_block_sparse_masks_for_bwd(
     tile_m,
     tile_n,
     spt,
+    sparse_tile_m=None,
+    sparse_tile_n=None,
+    return_block_mask=False,
 ):
-    sparse_tile_m = 2 * tile_m if COMPUTE_CAPABILITY == 10 else tile_m
+    sparse_tile_m = sparse_tile_m or (2 * tile_m if COMPUTE_CAPABILITY == 10 else tile_m)
+    sparse_tile_n = sparse_tile_n or tile_n
     bm = create_block_mask(
         mask_mod_flex,
         batch_size,
@@ -2045,7 +2637,7 @@ def _build_block_sparse_masks_for_bwd(
         seqlen_q,
         seqlen_k,
         device="cuda",
-        BLOCK_SIZE=(sparse_tile_m, tile_n),
+        BLOCK_SIZE=(sparse_tile_m, sparse_tile_n),
     )
     (
         _seq_q,
@@ -2066,21 +2658,24 @@ def _build_block_sparse_masks_for_bwd(
         mask_block_idx=kv_mask_idx,
         full_block_cnt=full_kv_cnt,
         full_block_idx=full_kv_idx,
-        block_size=(sparse_tile_m, tile_n),
+        block_size=(sparse_tile_m, sparse_tile_n),
     )
     block_sparse_mask_bwd = BlockSparseTensorsTorch(
         mask_block_cnt=q_mask_cnt,
         mask_block_idx=q_mask_idx,
         full_block_cnt=full_q_cnt,
         full_block_idx=full_q_idx,
-        block_size=(sparse_tile_m, tile_n),
+        block_size=(sparse_tile_m, sparse_tile_n),
     )
     dq_write_order = compute_dq_write_order_from_block_mask(bm, spt=spt)
-    return block_sparse_mask_fwd, block_sparse_mask_bwd._replace(
+    block_sparse_mask_bwd = block_sparse_mask_bwd._replace(
         dq_write_order=dq_write_order[0],
         dq_write_order_full=dq_write_order[1],
         spt=spt,
     )
+    if return_block_mask:
+        return block_sparse_mask_fwd, block_sparse_mask_bwd, bm
+    return block_sparse_mask_fwd, block_sparse_mask_bwd
 
 
 @pytest.mark.skipif(COMPUTE_CAPABILITY not in (10, 11), reason="deterministic bwd only supported on sm100/sm110")
@@ -2262,6 +2857,285 @@ def _setup_block_sparse_deterministic_validation_case():
     return q, k, v, out_cute, lse_cute, torch.randn_like(out_cute), block_sparse_mask_bwd, tile_m, tile_n
 
 
+@pytest.mark.skipif(COMPUTE_CAPABILITY != 10, reason="SM100-only deterministic coarse-KV repro")
+def test_block_sparse_bwd_deterministic_kv_subtile_repro():
+    torch.manual_seed(42)
+    batch_size = 1
+    nheads = 1
+    seqlen_q = 384
+    seqlen_k = 1024
+    headdim = 128
+    tile_m = 128
+    tile_n = 128
+    sparse_tile_m = 256
+    sparse_tile_n = 512
+    dtype = torch.bfloat16
+
+    def mask_mod_flex(b, h, q_idx, kv_idx):
+        return q_idx >= 0
+
+    tensors = create_tensors(
+        batch_size, seqlen_q, seqlen_k, nheads, nheads, headdim, headdim, dtype
+    )
+    block_sparse_mask_fwd, block_sparse_mask_bwd, block_mask = _build_block_sparse_masks_for_bwd(
+        mask_mod_flex=mask_mod_flex,
+        batch_size=batch_size,
+        nheads=nheads,
+        seqlen_q=seqlen_q,
+        seqlen_k=seqlen_k,
+        tile_m=tile_m,
+        tile_n=tile_n,
+        spt=False,
+        sparse_tile_m=sparse_tile_m,
+        sparse_tile_n=sparse_tile_n,
+        return_block_mask=True,
+    )
+    out_cute, lse_cute, *_ = _flash_attn_fwd(
+        q=tensors["q"],
+        k=tensors["k"],
+        v=tensors["v"],
+        out=tensors["out"],
+        lse=tensors["lse"],
+        softmax_scale=1.0 / math.sqrt(headdim),
+        tile_mn=(tile_m, tile_n),
+        mask_mod=None,
+        block_sparse_tensors=block_sparse_mask_fwd,
+        return_lse=True,
+    )
+    grad_out = torch.randn_like(out_cute)
+
+    dq0, dk0, dv0 = run_cute_mask_bwd(
+        tensors["q"],
+        tensors["k"],
+        tensors["v"],
+        out_cute,
+        lse_cute,
+        grad_out,
+        None,
+        block_sparse_mask_bwd=block_sparse_mask_bwd,
+        tile_m=tile_m,
+        tile_n=tile_n,
+        deterministic=True,
+    )
+    dq1, dk1, dv1 = run_cute_mask_bwd(
+        tensors["q"],
+        tensors["k"],
+        tensors["v"],
+        out_cute,
+        lse_cute,
+        grad_out,
+        None,
+        block_sparse_mask_bwd=block_sparse_mask_bwd,
+        tile_m=tile_m,
+        tile_n=tile_n,
+        deterministic=True,
+    )
+    dq_ref_kernel, dk_ref_kernel, dv_ref_kernel = run_cute_mask_bwd(
+        tensors["q"],
+        tensors["k"],
+        tensors["v"],
+        out_cute,
+        lse_cute,
+        grad_out,
+        None,
+        block_sparse_mask_bwd=block_sparse_mask_bwd,
+        tile_m=tile_m,
+        tile_n=tile_n,
+        deterministic=False,
+    )
+    out_ref_fp32, dq_ref_fp32, dk_ref_fp32, dv_ref_fp32 = run_flex_reference_bwd(
+        tensors["q"], tensors["k"], tensors["v"], block_mask, grad_out, dtype=torch.float32
+    )
+    out_pt, dq_pt, dk_pt, dv_pt = run_flex_reference_bwd(
+        tensors["q"], tensors["k"], tensors["v"], block_mask, grad_out
+    )
+
+    assert_fwd_matches_reference(out_cute, out_ref_fp32, out_pt)
+    dq_ref = dq_ref_fp32.to(dtype)
+    pt_dq_err = (dq_pt - dq_ref).abs().max().item()
+    cute_dq_err = (dq0 - dq_ref).abs().max().item()
+    assert cute_dq_err <= 2 * pt_dq_err + 1e-5
+    torch.testing.assert_close(dq0, dq_ref_kernel, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(dk0, dk_ref_kernel, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(dv0, dv_ref_kernel, rtol=2e-2, atol=2e-2)
+    assert torch.equal(dq1, dq0)
+    assert torch.equal(dk1, dk0)
+    assert torch.equal(dv1, dv0)
+
+
+@pytest.mark.skipif(COMPUTE_CAPABILITY != 10, reason="SM100-only deterministic coarse-KV SPT test")
+@pytest.mark.parametrize(
+    "seqlen,sparse_tile_n",
+    [
+        (1152, 384),  # f=3 odd -> 1CTA, coarse grid tiles the schedule exactly
+        (1024, 512),  # f=4 -> 2CTA, exact cover
+        (1023, 384),  # f=3 -> 1CTA, truncated tail sparse block (9 implied vs 8 scheduled)
+        (641, 512),  # f=4 -> 2CTA, truncated tail sparse block (4 implied vs 3 cta-groups)
+        (1793, 768),  # f=6 -> 2CTA, 3 groups per sparse block, truncated tail (2 of 3)
+        (1089, 512),  # f=4 -> 2CTA, odd scheduled tile count (cluster pad) + truncated tail
+    ],
+)
+def test_block_sparse_bwd_deterministic_spt_kv_subtile(seqlen, sparse_tile_n):
+    """Deterministic SPT with coarse KV blocks: covers the in-kernel lock expansion
+    (local_group reversal within the scheduled group count) and the semaphore bridge
+    over unscheduled tail groups, for both 1CTA and 2CTA paths. Asserts run-to-run
+    bitwise determinism and closeness to the non-deterministic reference."""
+    torch.manual_seed(42)
+    batch_size = 1
+    nheads = 2
+    headdim = 128
+    tile_m = tile_n = 128
+    dtype = torch.bfloat16
+
+    mask_mod_cute, mask_mod_flex = get_mask_pair("causal", seqlen_q=seqlen, seqlen_k=seqlen)
+    tensors = create_tensors(batch_size, seqlen, seqlen, nheads, nheads, headdim, headdim, dtype)
+    block_sparse_mask_fwd, block_sparse_mask_bwd, block_mask = _build_block_sparse_masks_for_bwd(
+        mask_mod_flex=mask_mod_flex,
+        batch_size=batch_size,
+        nheads=nheads,
+        seqlen_q=seqlen,
+        seqlen_k=seqlen,
+        tile_m=tile_m,
+        tile_n=tile_n,
+        spt=True,
+        sparse_tile_m=256,
+        sparse_tile_n=sparse_tile_n,
+        return_block_mask=True,
+    )
+    out_cute, lse_cute, *_ = _flash_attn_fwd(
+        q=tensors["q"],
+        k=tensors["k"],
+        v=tensors["v"],
+        out=tensors["out"],
+        lse=tensors["lse"],
+        softmax_scale=1.0 / math.sqrt(headdim),
+        tile_mn=(tile_m, tile_n),
+        mask_mod=mask_mod_cute,
+        block_sparse_tensors=block_sparse_mask_fwd,
+        return_lse=True,
+    )
+    grad_out = torch.randn_like(out_cute)
+
+    def bwd(deterministic):
+        return run_cute_mask_bwd(
+            tensors["q"],
+            tensors["k"],
+            tensors["v"],
+            out_cute,
+            lse_cute,
+            grad_out,
+            mask_mod_cute,
+            block_sparse_mask_bwd=block_sparse_mask_bwd,
+            tile_m=tile_m,
+            tile_n=tile_n,
+            deterministic=deterministic,
+        )
+
+    dq0, dk0, dv0 = bwd(True)
+    dq1, dk1, dv1 = bwd(True)
+    dq_nd, dk_nd, dv_nd = bwd(False)
+
+    assert torch.equal(dq1, dq0)
+    assert torch.equal(dk1, dk0)
+    assert torch.equal(dv1, dv0)
+    torch.testing.assert_close(dq0, dq_nd, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(dk0, dk_nd, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(dv0, dv_nd, rtol=2e-2, atol=2e-2)
+
+    _, dq_ref_fp32, dk_ref_fp32, dv_ref_fp32 = run_flex_reference_bwd(
+        tensors["q"], tensors["k"], tensors["v"], block_mask, grad_out, dtype=torch.float32
+    )
+    _, dq_pt, dk_pt, dv_pt = run_flex_reference_bwd(
+        tensors["q"], tensors["k"], tensors["v"], block_mask, grad_out
+    )
+    assert_bwd_matches_reference(
+        dq0, dk0, dv0,
+        dq_ref_fp32, dk_ref_fp32, dv_ref_fp32,
+        dq_pt, dk_pt, dv_pt,
+        dtype, min_seqlen=seqlen,
+    )
+
+
+@pytest.mark.skipif(COMPUTE_CAPABILITY != 10, reason="SM100-only compile-key regression")
+def test_sm100_block_sparse_bwd_q_subtile_compile_key():
+    """Two bwd calls differing only in sparse_block_size_q must not share a kernel.
+
+    q_subtile_factor is a kernel constexpr; if it is missing from the compile key the
+    second call silently reuses the first kernel and produces wrong gradients.
+    """
+    batch_size = 1
+    nheads = 2
+    seqlen = 1024
+    headdim = 128
+    tile_m = tile_n = 128
+    dtype = torch.bfloat16
+
+    compile_cache = _flash_attn_bwd.compile_cache
+    _flash_attn_bwd.compile_cache = get_jit_cache("test_mask_mod.q_subtile_compile_key")
+    try:
+        for sparse_tile_m in (256, 512):
+            torch.manual_seed(7)
+            mask_mod_cute, mask_mod_flex = get_mask_pair(
+                "causal", seqlen_q=seqlen, seqlen_k=seqlen
+            )
+            tensors = create_tensors(
+                batch_size, seqlen, seqlen, nheads, nheads, headdim, headdim, dtype
+            )
+            sparse_fwd, sparse_bwd, block_mask = _build_block_sparse_masks_for_bwd(
+                mask_mod_flex=mask_mod_flex,
+                batch_size=batch_size,
+                nheads=nheads,
+                seqlen_q=seqlen,
+                seqlen_k=seqlen,
+                tile_m=tile_m,
+                tile_n=tile_n,
+                spt=False,
+                sparse_tile_m=sparse_tile_m,
+                sparse_tile_n=tile_n,
+                return_block_mask=True,
+            )
+            out_cute, lse_cute, *_ = _flash_attn_fwd(
+                q=tensors["q"],
+                k=tensors["k"],
+                v=tensors["v"],
+                out=tensors["out"],
+                lse=tensors["lse"],
+                softmax_scale=1.0 / math.sqrt(headdim),
+                tile_mn=(tile_m, tile_n),
+                mask_mod=mask_mod_cute,
+                block_sparse_tensors=sparse_fwd,
+                return_lse=True,
+            )
+            grad_out = torch.randn_like(out_cute)
+            dq, dk, dv = run_cute_mask_bwd(
+                tensors["q"],
+                tensors["k"],
+                tensors["v"],
+                out_cute,
+                lse_cute,
+                grad_out,
+                mask_mod_cute,
+                block_sparse_mask_bwd=sparse_bwd,
+                tile_m=tile_m,
+                tile_n=tile_n,
+            )
+            _, dq_ref_fp32, dk_ref_fp32, dv_ref_fp32 = run_flex_reference_bwd(
+                tensors["q"], tensors["k"], tensors["v"], block_mask, grad_out,
+                dtype=torch.float32,
+            )
+            _, dq_pt, dk_pt, dv_pt = run_flex_reference_bwd(
+                tensors["q"], tensors["k"], tensors["v"], block_mask, grad_out
+            )
+            assert_bwd_matches_reference(
+                dq, dk, dv,
+                dq_ref_fp32, dk_ref_fp32, dv_ref_fp32,
+                dq_pt, dk_pt, dv_pt,
+                dtype, min_seqlen=seqlen,
+            )
+    finally:
+        _flash_attn_bwd.compile_cache = compile_cache
+
+
 @pytest.mark.skipif(COMPUTE_CAPABILITY not in (10, 11), reason="deterministic bwd only supported on sm100/sm110")
 def test_block_sparse_bwd_deterministic_missing_dq_write_order_raises():
     q, k, v, out_cute, lse_cute, grad_out, block_sparse_mask_bwd, tile_m, tile_n = (
@@ -2399,26 +3273,30 @@ def test_block_sparse_splitkv_matches_unsplit():
     torch.manual_seed(123)
     batch_size = 1
     nheads = 4
-    seqlen = 2048
+    seqlen_q = 513
+    seqlen_k = 769
     headdim = 64
     tile_m = 128
     tile_n = 128
     dtype = torch.bfloat16
     sparse_tile_m = 2 * tile_m
+    sparse_tile_n = 2 * tile_n
 
-    mask_mod_cute, mask_mod_flex = get_mask_pair("causal", seqlen_q=seqlen, seqlen_k=seqlen)
+    mask_mod_cute, mask_mod_flex = get_mask_pair(
+        "causal", seqlen_q=seqlen_q, seqlen_k=seqlen_k
+    )
     tensors = create_tensors(
-        batch_size, seqlen, seqlen, nheads, nheads, headdim, headdim, dtype
+        batch_size, seqlen_q, seqlen_k, nheads, nheads, headdim, headdim, dtype
     )
 
     bm = create_block_mask(
         mask_mod_flex,
         batch_size,
         nheads,
-        seqlen,
-        seqlen,
+        seqlen_q,
+        seqlen_k,
         device="cuda",
-        BLOCK_SIZE=(sparse_tile_m, tile_n),
+        BLOCK_SIZE=(sparse_tile_m, sparse_tile_n),
     )
     (_, _, kv_mask_cnt, kv_mask_idx, full_kv_cnt, full_kv_idx, *_) = bm.as_tuple()
     block_sparse_fwd = BlockSparseTensorsTorch(
@@ -2426,7 +3304,7 @@ def test_block_sparse_splitkv_matches_unsplit():
         mask_block_idx=kv_mask_idx,
         full_block_cnt=full_kv_cnt,
         full_block_idx=full_kv_idx,
-        block_size=(sparse_tile_m, tile_n),
+        block_size=(sparse_tile_m, sparse_tile_n),
     )
 
     out_unsplit, lse_unsplit, *_ = _flash_attn_fwd(
@@ -2452,18 +3330,21 @@ def test_block_sparse_splitkv_matches_unsplit():
         causal=False,
         mask_mod=mask_mod_cute,
         block_sparse_tensors=block_sparse_fwd,
-        num_splits=3,
+        num_splits=5,
         return_lse=True,
     )
 
-    out_ref = compute_reference_flex_attn(tensors, mask_mod_flex, block_size=(sparse_tile_m, tile_n))
+    out_ref = compute_reference_flex_attn(
+        tensors, mask_mod_flex, block_size=(sparse_tile_m, sparse_tile_n)
+    )
     out_ref_fp32 = compute_reference_flex_attn(
         {name: tensor.float() for name, tensor in tensors.items()},
         mask_mod_flex,
-        block_size=(sparse_tile_m, tile_n),
+        block_size=(sparse_tile_m, sparse_tile_n),
     )
 
     assert_fwd_matches_reference(out_split, out_ref_fp32, out_ref)
+    assert torch.allclose(out_split, out_unsplit, atol=4e-3, rtol=4e-3)
     assert torch.allclose(lse_split, lse_unsplit, atol=2e-3, rtol=2e-3)
 
 
