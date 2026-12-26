@@ -8,21 +8,30 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from flash_attn.cute import config as config_module
-from flash_attn.cute import interface
+from flash_attn.cute import interface, utils
 from flash_attn.cute.config import (
+    SM100_PV_ONES_ALIGN_BYTES,
+    SM100_PV_ONES_TILE_ELEMS,
     SM100_SMEM_BYTES,
     FwdConfig,
     FwdHeuristicInputs,
+    MlaFwdConfig,
+    MlaFwdHeuristicInputs,
+    PvNormalizer,
     Sm90Registers,
     Sm100Registers,
     TunedSm100Overrides,
     derive_fwd_config,
     select_ex2_emu,
     select_fwd_config,
+    select_mla_fwd_config,
     select_registers,
     select_sm100_smem_layout,
     sm100_fwd_smem_bytes,
+    sm100_smem_capacity,
     sm100_uneven_kv_smem,
+    SM90_SMEM_BYTES,
+    sm90_fwd_tile_smem_bytes,
     validate_fwd_config,
 )
 
@@ -1043,24 +1052,62 @@ def test_mxfp8_qk_policy_follows_its_own_rows():
     assert select_fwd_config(causal_hd64._replace(device_arch=103)).sm_stats_cross_stage
 
 
-@pytest.mark.parametrize("mxfp8_path", ["qk", "pv"])
+_PV_FP32 = dict(mxfp8_path="pv", pv_normalizer=PvNormalizer.FP32)
+# (mxfp8_path, pv_normalizer): QK-only, then native PV with each normalizer.
+_MXFP8_MODES = [
+    ("qk", PvNormalizer.ROUNDED_P), ("pv", PvNormalizer.ROUNDED_P), ("pv", PvNormalizer.FP32)
+]
+
+
+def pv_ones_bytes(device_arch, causal):
+    """Fixed SMEM of "rounded_p" native PV's all-ones tiles: E4M3 (+ BF16 if causal on sm_107)
+    plus alignment padding per field."""
+    tile, align = SM100_PV_ONES_TILE_ELEMS, SM100_PV_ONES_ALIGN_BYTES
+    if device_arch == 107:
+        return tile + (2 * tile if causal else 0) + 2 * align
+    return tile + align
+
+
+@pytest.mark.parametrize(("mxfp8_path", "pv_normalizer"), _MXFP8_MODES)
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("device_arch", [100, 103, 107])
-def test_mxfp8_kv_stages_fit_the_scales(mxfp8_path, head_dim, causal, device_arch):
+def test_mxfp8_kv_stages_fit_the_scales(mxfp8_path, pv_normalizer, head_dim, causal, device_arch):
     inputs = make_inputs(dtype="torch.float8_e4m3fn", head_dim=head_dim, head_dim_v=head_dim,
-                         causal=causal, device_arch=device_arch, mxfp8_path=mxfp8_path)
+                         causal=causal, device_arch=device_arch, mxfp8_path=mxfp8_path,
+                         pv_normalizer=pv_normalizer)
     config = select_fwd_config(inputs)
     # Fixed storage: E4M3 Q + Q scales + BF16 O (+ one P-scale chunk for native PV).
     # Each K/V stage: max(K bytes, V bytes) + one shared scale chunk.
     rows = config.q_stage * 128
     q_o = rows * head_dim + config.q_stage * 512 + rows * head_dim * 2
-    q_o += 512 if mxfp8_path == "pv" else 0
+    q_o += 0 if mxfp8_path == "qk" else 512
+    rounded_p = mxfp8_path == "pv" and pv_normalizer is PvNormalizer.ROUNDED_P
+    if rounded_p and (device_arch == 107 or config.q_stage == 2):
+        q_o += pv_ones_bytes(device_arch, causal)  # all-ones tiles of the P row-sum MMAs
     bf16_v = mxfp8_path == "qk" or causal  # causal native PV: BF16 diagonal V blocks
     kv_stage_bytes = 128 * head_dim * (2 if bf16_v else 1) + 512
-    assert config.kv_stage == min((224 * 1024 - q_o) // kv_stage_bytes, 32)
+    # sm_107 causal hd128 native PV takes a 288 KiB budget (SM107_MXFP8_PV_TUNING).
+    sm107_causal_hd128_pv = (device_arch, mxfp8_path, causal, head_dim) == (107, "pv", True, 128)
+    budget_kib = 288 if sm107_causal_hd128_pv else 224
+    assert config.kv_stage == min((budget_kib * 1024 - q_o) // kv_stage_bytes, 32)
     for has_lse in (False, True):
-        assert sm100_fwd_smem_bytes(config, inputs._replace(has_lse=has_lse)) <= SM100_SMEM_BYTES
+        smem_bytes = sm100_fwd_smem_bytes(config, inputs._replace(has_lse=has_lse))
+        assert smem_bytes <= sm100_smem_capacity(device_arch)
+
+
+def test_sm107_pv_ones_tiles_fill_the_smem_capacity():
+    # Non-causal "rounded_p" hd64, two Q stages, 32 K/V stages, no LSE: sSFP ends 512 bytes past
+    # a 1 KiB boundary and the 2 KiB E4M3 ones tile starts at the next one, ending at exactly
+    # 327 KiB. LSE's third statistic grows the header past its 1 KiB boundary: 1 KiB over.
+    inputs = make_inputs(dtype="torch.float8_e4m3fn", device_arch=107, mxfp8_path="pv")
+    config = replace(select_fwd_config(inputs), kv_stage=32)
+    assert (config.q_stage, config.overlap_sO_sQ) == (2, False)
+    assert sm100_fwd_smem_bytes(config, inputs) == 327 * 1024
+    validate_fwd_config(config, inputs)
+    with_lse = inputs._replace(has_lse=True)
+    with pytest.raises(ValueError, match=f"needs {328 * 1024} bytes"):
+        validate_fwd_config(replace(select_fwd_config(with_lse), kv_stage=32), with_lse)
 
 
 def test_mxfp8_pv_register_splits():
@@ -1071,22 +1118,21 @@ def test_mxfp8_pv_register_splits():
         assert not (config.use_2cta_instrs or config.use_s_ping_pong)
         return astuple(config.registers)
 
-    # sm_100/sm_103: the MMA warp needs more than the hd128 FP8 default leaves it.
-    assert registers() == (184, 80, 64)
+    # sm_100/sm_103 with two Q stages: the ones MMA adds MMA-warp pressure at hd128.
+    assert registers() == (176, 64, 96)
+    # Otherwise the MMA warp needs more than the hd128 FP8 default leaves it.
+    assert registers(max_seqlen_q=128, total_q=256) == (184, 80, 64)
     assert registers(head_dim=64, head_dim_v=64) == (192, 64, 64)
-    assert registers(device_arch=103) == (168, 96, 80)
-    # sm_107 has dedicated scale columns: only hd64 overrides the FP8 split.
-    assert registers(device_arch=107, head_dim=64, head_dim_v=64) == (160, 96, 96)
-    assert registers(device_arch=107) == astuple(
-        select_fwd_config(pv._replace(device_arch=107, mxfp8_path=None, pack_gqa=False,
-                                      disable_2cta=True)).registers
-    )
-    # Causal native PV without CLC runs a single-tile scheduler, so sm_103 keeps the sm_100
-    # split, and sm_107 hd64 keeps the FP8 one.
+    assert registers(device_arch=103, max_seqlen_q=128, total_q=256) == (168, 96, 80)
+    # sm_107 has dedicated scale columns and its own "rounded_p" table.
+    assert registers(device_arch=107) == (192, 80, 48)
+    assert registers(device_arch=107, head_dim=64, head_dim_v=64) == (176, 96, 64)
+    assert registers(device_arch=107, head_dim=64, head_dim_v=64, causal=True) == (184, 72, 72)
+    # Causal native PV without CLC runs a single-tile scheduler: no sm_103-specific split, so
+    # both families take the ones-MMA causal hd128 split.
     causal_103 = pv._replace(device_arch=103, causal=True)
     no_clc = derive_fwd_config(select_fwd_config(causal_103), causal_103, use_clc_scheduler=False)
-    assert astuple(no_clc.registers) == (184, 80, 64)
-    assert registers(device_arch=107, head_dim=64, head_dim_v=64, causal=True) == (168, 96, 80)
+    assert astuple(no_clc.registers) == (176, 80, 80)
 
 
 _MXFP8_CAUSAL = dict(dtype="torch.float8_e4m3fn", causal=True)
@@ -1108,6 +1154,9 @@ _MXFP8_CLC_HD64 = Sm100Registers(softmax=184, correction=64, other=80)
         ({"mxfp8_path": "pv", "device_arch": 100}, True, None),
         ({"mxfp8_path": "pv", "device_arch": 103}, True, _MXFP8_CLC_HD64),
         ({"mxfp8_path": "pv", "device_arch": 107}, False, None),
+        ({**_PV_FP32, "device_arch": 103, **_HD128}, True, _MXFP8_CLC_HD64),
+        ({**_PV_FP32, "device_arch": 107, **_HD128}, True, None),
+        ({**_PV_FP32, "device_arch": 103}, True, None),
     ],
 )
 def test_causal_mxfp8_clc_cells(changes, clc, registers):
@@ -1128,3 +1177,355 @@ def test_mxfp8_pv_keeps_hardware_exp2():
     assert fp8.ex2_emu_freq > 0
     config = select_fwd_config(pv)
     assert (config.ex2_emu_freq, config.ex2_emu_start_frg) == (0, 0)
+    emulated = replace(config, ex2_emu_freq=8, ex2_emu_start_frg=1)
+    with pytest.raises(ValueError, match="requires hardware exp2"):
+        validate_fwd_config(emulated, pv)
+    validate_fwd_config(emulated, pv._replace(pv_normalizer=PvNormalizer.FP32))
+
+
+@pytest.mark.parametrize("mxfp8_path", [None, "qk"])
+def test_fp32_normalizer_requires_native_pv(mxfp8_path):
+    inputs = make_inputs(dtype="torch.float8_e4m3fn", mxfp8_path=mxfp8_path)
+    config = select_fwd_config(inputs)
+    with pytest.raises(ValueError, match="requires native MXFP8 PV"):
+        validate_fwd_config(config, inputs._replace(pv_normalizer=PvNormalizer.FP32))
+
+
+def test_mxfp8_pv_fp32_policy():
+    fp32 = make_inputs(dtype="torch.float8_e4m3fn", head_dim=128, head_dim_v=128, **_PV_FP32)
+    # sm_100 "fp32" has its own spill-free splits; sm_103 keeps the native-PV one.
+    assert astuple(select_fwd_config(fp32).registers) == (176, 64, 96)
+    assert astuple(select_fwd_config(fp32._replace(device_arch=103)).registers) == (168, 96, 80)
+    assert astuple(select_fwd_config(fp32._replace(device_arch=107)).registers) == (168, 96, 80)
+    # Causal "fp32" hd128 runs CLC with its own split on sm_100 and sm_103.
+    causal_inputs = fp32._replace(causal=True)
+    causal = select_fwd_config(causal_inputs)
+    assert causal.use_clc_scheduler and astuple(causal.registers) == (184, 64, 80)
+    no_clc = derive_fwd_config(causal, causal_inputs, use_clc_scheduler=False)
+    assert astuple(no_clc.registers) == (192, 64, 64)
+    # "fp32" emulates half the exp2 pairs in eligible fragments (32 of 128 columns); the first and
+    # last fragments stay on MUFU.EX2.
+    assert (causal.ex2_emu_freq, causal.ex2_emu_start_frg) == (8, 1)
+    assert select_fwd_config(fp32._replace(device_arch=103)).ex2_emu_freq == 0
+    assert select_fwd_config(fp32).sm_stats_cross_stage
+    assert not select_fwd_config(
+        fp32._replace(pv_normalizer=PvNormalizer.ROUNDED_P)
+    ).sm_stats_cross_stage
+
+
+@pytest.mark.parametrize("pv_normalizer", list(PvNormalizer))
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_sm107_native_pv_schedule_follows_its_table(pv_normalizer, causal, head_dim):
+    inputs = make_inputs(dtype="torch.float8_e4m3fn", head_dim=head_dim, head_dim_v=head_dim,
+                         causal=causal, device_arch=107, mxfp8_path="pv",
+                         pv_normalizer=pv_normalizer)
+    config = select_fwd_config(inputs)
+    tuning = config_module.SM107_MXFP8_PV_TUNING.get(
+        (pv_normalizer, head_dim, causal), config_module.Sm107PvTuning()
+    )
+    schedule = (config.split_p_k64, config.sm_stats_mbarrier, config.sm_stats_early)
+    assert schedule == (tuning.split_p, tuning.stats_mbarrier, tuning.early_stats)
+    # Each field is an explicit choice on sm_107 native PV; derive keeps a set one.
+    flipped = derive_fwd_config(config, inputs, split_p_k64=not config.split_p_k64)
+    assert flipped.split_p_k64 != config.split_p_k64
+    # Off that path the fields stay False and validation rejects them.
+    for changes in (
+        {"device_arch": 100},
+        {"mxfp8_path": "qk", "pv_normalizer": PvNormalizer.ROUNDED_P},
+    ):
+        other = inputs._replace(**changes)
+        other_config = select_fwd_config(other)
+        assert not (other_config.split_p_k64 or other_config.sm_stats_mbarrier
+                    or other_config.sm_stats_early)
+        with pytest.raises(ValueError, match="need sm_107 native MXFP8 PV"):
+            validate_fwd_config(replace(other_config, sm_stats_early=True), other)
+
+
+@pytest.mark.parametrize("dims", [_HD128, _HD192], ids=["hd128", "hd192"])
+def test_block_sparse_noncausal_claims_tiles_dynamically(dims):
+    # A block mask (e.g. flex attention's causal block mask, which reaches FA4 as noncausal)
+    # gives Q tiles different amounts of work; an up-front static split would idle SMs.
+    dense = select_fwd_config(make_inputs(**dims))
+    sparse = select_fwd_config(make_inputs(use_block_sparsity=True, **dims))
+    assert dense.is_static_persistent and not dense.use_clc_scheduler
+    assert sparse.use_clc_scheduler and not sparse.is_static_persistent
+    # Global LPT was measured on dense causal only; few tiles per SM would otherwise enable it.
+    few_tiles = make_inputs(causal=True, batch_size=1, num_heads=4, num_heads_kv=4, **dims)
+    causal_sparse = select_fwd_config(few_tiles._replace(use_block_sparsity=True))
+    assert causal_sparse.use_clc_scheduler and not causal_sparse.lpt_global
+
+
+# H100: at head dim 256, (128, 80) launches; (128, 128) failed at launch (cudaErrorInvalidValue).
+@pytest.mark.parametrize(("tile", "smem_bytes"), [((128, 80), 230400), ((128, 128), 328704)])
+def test_sm90_fwd_rejects_tile_over_shared_memory(tile, smem_bytes):
+    inputs = make_inputs(device_arch=90, **_HD256)
+    inputs = inputs._replace(requested_tile_m=tile[0], requested_tile_n=tile[1])
+    assert sm90_fwd_tile_smem_bytes(*tile, True, 256, 256) == smem_bytes
+    if smem_bytes <= SM90_SMEM_BYTES:
+        config = select_fwd_config(inputs)
+        assert (config.tile_m, config.tile_n, config.mma_pv_is_rs) == (*tile, True)
+    else:
+        with pytest.raises(ValueError, match=f"needs {smem_bytes} bytes of shared memory"):
+            select_fwd_config(inputs)
+
+
+@pytest.mark.parametrize(
+    "config,changes",
+    [
+        (select_fwd_config(make_inputs()), {}),
+        (select_fwd_config(make_inputs(**_PADDED_VARLEN)), {"use_dynamic_varlen": False}),
+        (select_fwd_config(make_inputs(device_arch=90)), {}),
+        (
+            MlaFwdConfig(kernel="2cta", tile_m=128, tile_n=128, q_stage=1, num_splits=4,
+                         pack_gqa=False, use_clc_scheduler=False, s_ahead=False),
+            {"tile_m": 0, "q_stage": 0, "num_splits": 2},
+        ),
+    ],
+    ids=["base", "dynamic_varlen", "sm90", "mla"],
+)
+def test_fwd_codegen_config_is_cached(config, changes):
+    key_config = interface.fwd_codegen_config(config)
+    assert key_config == replace(config, **changes)
+    assert interface.fwd_codegen_config(config) is key_config
+
+
+def test_sm100_hd512_tile_mn_validation():
+    prefill = make_inputs(head_dim=512, head_dim_v=512)
+    cfg_2cta = select_fwd_config(prefill._replace(requested_tile_m=128, requested_tile_n=128))
+    assert cfg_2cta.use_2cta_instrs and (cfg_2cta.tile_m, cfg_2cta.tile_n) == (128, 128)
+
+    decode = make_inputs(**_DECODE, head_dim=512, head_dim_v=512)
+    cfg_1cta = select_fwd_config(decode._replace(requested_tile_m=64, requested_tile_n=64))
+    assert not cfg_1cta.use_2cta_instrs and (cfg_1cta.tile_m, cfg_1cta.tile_n) == (64, 64)
+
+    for tile_m, tile_n in ((64, 128), (64, 64)):
+        with pytest.raises(ValueError, match=r"SM100 hd512 2CTA requires tile_mn=\(128, 128\)"):
+            select_fwd_config(prefill._replace(requested_tile_m=tile_m, requested_tile_n=tile_n))
+
+
+def test_sm120_hd512_tile_mn_validation():
+    prefill = make_inputs(device_arch=120, head_dim=512, head_dim_v=512)
+    cfg_pre = select_fwd_config(prefill._replace(requested_tile_m=64, requested_tile_n=32))
+    assert (cfg_pre.tile_m, cfg_pre.tile_n) == (64, 32)
+
+    decode = make_inputs(device_arch=120, **_DECODE, head_dim=512, head_dim_v=512)
+    cfg_dec = select_fwd_config(decode._replace(requested_tile_m=16, requested_tile_n=32))
+    assert (cfg_dec.tile_m, cfg_dec.tile_n) == (16, 32)
+
+    for tile_m, tile_n in ((64, 64), (128, 32)):
+        with pytest.raises(ValueError, match=r"SM120 hd512 requires tile_mn=\(64, 32\)"):
+            select_fwd_config(prefill._replace(requested_tile_m=tile_m, requested_tile_n=tile_n))
+    for tile_m, tile_n in ((16, 64), (32, 32)):
+        with pytest.raises(ValueError, match=r"SM120 hd512 requires tile_mn=\(16, 32\)"):
+            select_fwd_config(decode._replace(requested_tile_m=tile_m, requested_tile_n=tile_n))
+
+
+def test_sm120_hd512_wide_gqa_decode_and_varlen_without_hint():
+    # Finding 7: 32/64 Q-heads per KV-head decode uses 64-row packed kernel + split-KV.
+    for h in (32, 64):
+        wide = make_inputs(
+            device_arch=120, num_sms=188, head_dim=512, head_dim_v=512,
+            num_heads=h, num_heads_kv=1, batch_size=8, total_q=8,
+            max_seqlen_q=1, max_seqlen_k=4096, requested_num_splits=None,
+        )
+        cfg = select_fwd_config(wide)
+        assert (cfg.tile_m, cfg.tile_n, cfg.pack_gqa) == (64, 32, True)
+        assert cfg.num_splits > 1
+        # Explicit split request also keeps the 64-row packed kernel.
+        cfg_split = select_fwd_config(wide._replace(requested_num_splits=16))
+        assert (cfg_split.tile_m, cfg_split.pack_gqa, cfg_split.num_splits) == (64, True, 16)
+        # Opting out of pack_gqa falls back to 16-row decode.
+        cfg_unpack = select_fwd_config(wide._replace(pack_gqa=False))
+        assert (cfg_unpack.tile_m, cfg_unpack.pack_gqa) == (16, False)
+
+    # Finding 8: varlen decode without max_seqlen_q hint uses total_q / batch_size.
+    varlen_no_hint = make_inputs(
+        device_arch=120, num_sms=188, head_dim=512, head_dim_v=512,
+        num_heads=16, num_heads_kv=2, batch_size=8, total_q=8,
+        max_seqlen_q=8, max_seqlen_k=8192, has_cu_seqlens_q=True,
+        has_max_seqlen_q_hint=False, requested_num_splits=None,
+    )
+    cfg_vl = select_fwd_config(varlen_no_hint)
+    assert (cfg_vl.tile_m, cfg_vl.tile_n, cfg_vl.pack_gqa) == (16, 32, True)
+    assert cfg_vl.num_splits > 1
+
+
+def test_sm120_hd512_wide_gqa_few_query_tokens():
+    # 32/64 Q-heads per KV-head keep the packed 64-row split-KV path up to 16 query tokens.
+    for h, seqlen_q in ((32, 2), (32, 3), (32, 16), (64, 2), (64, 16)):
+        few = make_inputs(
+            device_arch=120, num_sms=188, head_dim=512, head_dim_v=512,
+            num_heads=h, num_heads_kv=1, batch_size=1, total_q=seqlen_q,
+            max_seqlen_q=seqlen_q, max_seqlen_k=4096, requested_num_splits=None,
+        )
+        cfg = select_fwd_config(few)
+        assert (cfg.tile_m, cfg.pack_gqa) == (64, True)
+        assert cfg.num_splits > 1
+        prefill = select_fwd_config(few._replace(total_q=17, max_seqlen_q=17))
+        assert (prefill.tile_m, prefill.pack_gqa, prefill.num_splits) == (64, False, 1)
+
+
+def test_sm120_hd512_and_mla_strict_config_validation():
+    from flash_attn.cute.config import (
+        MlaFwdHeuristicInputs,
+        select_mla_fwd_config,
+        validate_mla_fwd_config,
+    )
+
+    prefill = make_inputs(device_arch=120, head_dim=512, head_dim_v=512, num_heads=3, num_heads_kv=1)
+    cfg = select_fwd_config(prefill)
+    for bad in (replace(cfg, use_2cta_instrs=True), replace(cfg, q_stage=2), replace(cfg, use_clc_scheduler=True)):
+        with pytest.raises(ValueError, match="SM120 hd512 does not support extra config overrides"):
+            validate_fwd_config(bad, prefill)
+    with pytest.raises(ValueError, match="pack_gqa=True requires 1 < qhead_per_kvhead dividing"):
+        select_fwd_config(prefill._replace(pack_gqa=True))
+
+    mla_fwd = make_inputs(
+        device_arch=120, head_dim=128, head_dim_v=512, num_heads=3, num_heads_kv=1,
+        max_seqlen_q=1, total_q=1, requested_num_splits=None,
+    )
+    mla_in = MlaFwdHeuristicInputs(fwd=mla_fwd)
+    mla_cfg = select_mla_fwd_config(mla_in)
+    with pytest.raises(ValueError, match="pack_gqa=True requires 1 < qhead_per_kvhead dividing"):
+        select_mla_fwd_config(MlaFwdHeuristicInputs(fwd=mla_fwd._replace(pack_gqa=True)))
+    with pytest.raises(ValueError, match=r"num_splits must be in \[1, 256\]"):
+        validate_mla_fwd_config(replace(mla_cfg, num_splits=300), mla_in)
+    for bad_mla in (replace(mla_cfg, kernel="2cta"), replace(mla_cfg, q_stage=2)):
+        with pytest.raises(ValueError, match="SM120 \\(128, 512\\) MLA does not support extra config overrides"):
+            validate_mla_fwd_config(bad_mla, mla_in)
+
+
+def test_splitkv_caps_partial_output_memory_on_large_varlen_q():
+    # Padded varlen Q buffer (total_q=32768, max_seqlen_q=1) with head_dim_v=256 on 200 SMs:
+    # total_mblocks=1 so unbounded selection picks 128 splits (~128 GiB FP32 out_partial).
+    # Each split needs 1 GiB (32768 * 32 * 256 * 4 B), so the default 2 GiB cap picks 2 splits.
+    inputs = make_inputs(
+        device_arch=100,
+        num_sms=200,
+        head_dim=256,
+        head_dim_v=256,
+        num_heads=32,
+        num_heads_kv=1,
+        batch_size=1,
+        total_q=32768,
+        total_k=32768,
+        max_seqlen_q=1,
+        max_seqlen_k=32768,
+        requested_num_splits=None,
+        requested_use_swapab=False,
+        has_cu_seqlens_q=True,
+        has_cu_seqlens_k=True,
+    )
+    cfg = select_fwd_config(inputs)
+    partial_bytes = cfg.num_splits * inputs.total_q * inputs.num_heads * inputs.head_dim_v * 4
+    assert partial_bytes <= 2 << 30
+    assert cfg.num_splits == 2
+
+    # Caller override via FwdHeuristicInputs.max_splitkv_partial_bytes raises or disables the cap.
+    larger_cap = select_fwd_config(inputs._replace(max_splitkv_partial_bytes=8 << 30))
+    assert larger_cap.num_splits == 8
+    uncapped = select_fwd_config(inputs._replace(max_splitkv_partial_bytes=None))
+    assert uncapped.num_splits == 128
+
+    # Caller-built scheduler metadata uses batch_size * max_seqlen_q so get_scheduler_metadata
+    # and _flash_attn_fwd always pick the same split count even on padded varlen Q buffers.
+    meta_side = select_fwd_config(
+        inputs._replace(
+            total_q=inputs.batch_size * inputs.max_seqlen_q,
+            has_caller_scheduler_metadata=True,
+        )
+    )
+    fwd_side = select_fwd_config(inputs._replace(has_caller_scheduler_metadata=True))
+    assert meta_side.num_splits == fwd_side.num_splits
+
+    # Invalid caps (non-positive, bool, or float such as 2e9) raise ValueError on every arch.
+    for bad_cap in (0, -1, True, False, 2e9):
+        with pytest.raises(ValueError, match="max_splitkv_partial_bytes"):
+            select_fwd_config(inputs._replace(max_splitkv_partial_bytes=bad_cap))
+
+    with pytest.raises(ValueError, match="max_splitkv_partial_bytes"):
+        select_fwd_config(inputs._replace(device_arch=90, max_splitkv_partial_bytes=-1))
+
+
+def test_splitkv_memory_cap_leaves_decode_unconstrained():
+    decode = make_inputs(
+        **{
+            **_DECODE,
+            "num_sms": 200,
+            "head_dim": 256,
+            "head_dim_v": 256,
+            "num_heads": 16,
+            "num_heads_kv": 1,
+            "total_q": 64,
+            "total_k": 65536,
+            "max_seqlen_k": 65536,
+        }
+    )
+    assert select_fwd_config(decode).num_splits > 16
+
+    tight = select_fwd_config(decode._replace(max_splitkv_partial_bytes=2 << 20))
+    assert tight.num_splits <= 2
+
+
+def test_splitkv_memory_cap_applies_to_sm120_and_mla():
+    sm120_hd512 = make_inputs(
+        device_arch=120,
+        num_sms=128,
+        head_dim=512,
+        head_dim_v=512,
+        num_heads=16,
+        num_heads_kv=1,
+        batch_size=1,
+        total_q=1,
+        total_k=32768,
+        max_seqlen_q=1,
+        max_seqlen_k=32768,
+        requested_num_splits=None,
+    )
+    assert select_fwd_config(sm120_hd512).num_splits > 2
+
+    sm120_tight = sm120_hd512._replace(max_splitkv_partial_bytes=64 << 10)
+    assert select_fwd_config(sm120_tight).num_splits <= 2
+
+    mla_fwd = make_inputs(
+        device_arch=100,
+        num_sms=200,
+        head_dim=192,
+        head_dim_v=512,
+        num_heads=128,
+        num_heads_kv=1,
+        batch_size=1,
+        total_q=1,
+        total_k=65536,
+        max_seqlen_q=1,
+        max_seqlen_k=65536,
+        pack_gqa=True,
+        requested_num_splits=None,
+    )
+    assert select_mla_fwd_config(MlaFwdHeuristicInputs(mla_fwd)).num_splits > 2
+
+    mla_tight = MlaFwdHeuristicInputs(mla_fwd._replace(max_splitkv_partial_bytes=512 << 10))
+    assert select_mla_fwd_config(mla_tight).num_splits <= 2
+
+
+def test_max_splitkv_partial_bytes_env_override(monkeypatch):
+    default = 2 << 30
+    monkeypatch.delenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES", raising=False)
+    assert utils._get_max_splitkv_partial_bytes_override(default) == default
+
+    for raw in ("", " ", "auto", " AUTO "):
+        monkeypatch.setenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES", raw)
+        assert utils._get_max_splitkv_partial_bytes_override(default) == default
+
+    for raw in ("0", "00", " 0 ", "none", " NONE "):
+        monkeypatch.setenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES", raw)
+        assert utils._get_max_splitkv_partial_bytes_override(default) is None
+
+    monkeypatch.setenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES", f" {4 << 30} ")
+    assert utils._get_max_splitkv_partial_bytes_override(default) == 4 << 30
+
+    for bad in ("-1", "2G", "invalid", "²"):
+        monkeypatch.setenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES", bad)
+        with pytest.raises(ValueError, match="FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES"):
+            utils._get_max_splitkv_partial_bytes_override(default)

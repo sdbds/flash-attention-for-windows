@@ -22,7 +22,7 @@ from flash_attn.cute.testing import (
     maybe_fake_tensor_mode,
     unpad_input,
 )
-from flash_attn.cute.cache_utils import JITCache
+from flash_attn.cute.cache_utils import JITCache, JITPersistentCache
 from flash_attn.cute.interface import (
     TensorwiseScales,
     _flash_attn_bwd_sparse_mla,
@@ -821,6 +821,55 @@ def test_flash_attn_mla_2cta_dense_varlen(h, causal, mode, monkeypatch):
             o, l = out[i: i + 1, :sq], lse[i: i + 1, :sq]
         o_ref, l_ref = _mla_dense_ref(qs[i][None], qvs[i][None], ks[i][None], vs[i][None], causal)
         _check_mla_vs_ref(o, l, o_ref, l_ref, f"sequence {i}")
+
+
+@pytest.mark.parametrize(
+    "h,h_kv,pack_gqa",
+    [(8, 8, None), (6, 2, False), (16, 2, False), (64, 1, False), (16, 2, None)],
+    ids=["mha", "gqa3-unpacked", "gqa8-unpacked", "mqa64-unpacked", "gqa8-packed"],
+)
+@pytest.mark.parametrize("causal", [False, True])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_mla_2cta_dense_varlen_o_stays_in_sequence(h, h_kv, pack_gqa, causal, monkeypatch):
+    """Dense 2CTA MLA with cu_seqlens_q and several tokens per tile: a tile that runs past its
+    sequence must not write O rows of the next one. The TMA O store writes whole 64-row boxes,
+    which only the ragged descriptor (pack_gqa) clips; without pack_gqa O is stored per row.
+    Sequence 0 ends early in its tile, so an overrun lands on sequences 1 to 3."""
+    if not IS_SM100:
+        pytest.skip()
+    monkeypatch.setenv("FLASH_ATTENTION_MLA_1CTA", "0")
+    device, dtype = "cuda", torch.bfloat16
+    torch.random.manual_seed(0)
+    seqlens_q, seqlens_k = [37, 129, 1, 200], [100, 300, 64, 200]
+    starts_q = list(itertools.accumulate([0] + seqlens_q))
+    starts_k = list(itertools.accumulate([0] + seqlens_k))
+    q = torch.randn(starts_q[-1], h, 64, device=device, dtype=dtype)
+    qv = torch.randn(starts_q[-1], h, 512, device=device, dtype=dtype)
+    k = torch.randn(starts_k[-1], h_kv, 64, device=device, dtype=dtype)
+    v = torch.randn(starts_k[-1], h_kv, 512, device=device, dtype=dtype)
+    call = dict(
+        qv=qv, causal=causal, pack_gqa=pack_gqa, num_splits=1, return_lse=True,
+        cu_seqlens_q=torch.tensor(starts_q, dtype=torch.int32, device=device),
+        cu_seqlens_k=torch.tensor(starts_k, dtype=torch.int32, device=device),
+        max_seqlen_q=max(seqlens_q), max_seqlen_k=max(seqlens_k),
+    )
+    # The overrun races with the next sequence's own tiles: repeat the launch.
+    runs = [_flash_attn_fwd(q, k, v, **call)[:2] for _ in range(4)]
+    if is_fake_mode():
+        return
+    g = h // h_kv
+    for i in range(len(seqlens_q)):
+        rows, keys = slice(starts_q[i], starts_q[i + 1]), slice(starts_k[i], starts_k[i + 1])
+        refs = [
+            _mla_dense_ref(
+                q[None, rows, j * g : (j + 1) * g], qv[None, rows, j * g : (j + 1) * g],
+                k[None, keys, j : j + 1], v[None, keys, j : j + 1], causal,
+            )
+            for j in range(h_kv)
+        ]
+        o_ref, l_ref = (torch.cat(x, dim=2) for x in zip(*refs))
+        for out, lse in runs:
+            _check_mla_vs_ref(out[rows][None], lse[rows][None], o_ref, l_ref, f"sequence {i}")
 
 
 @pytest.mark.skipif(not MLA_1CTA, reason="learnable sink test for the 1CTA MLA kernel")
@@ -2507,6 +2556,52 @@ def test_flash_attn_mla_sparse_bwd_token_chunk_varlen(nheads, shared_kv, recompu
         check_tensor_vs_ref(name, a, r, p_)
 
 
+@pytest.mark.parametrize("varlen", [False, True], ids=["fixed", "varlen"])
+@pytest.mark.parametrize("deterministic", [False, True])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_mla_sparse_bwd_deterministic(varlen, deterministic):
+    """Public autograd must reject unsupported deterministic sparse-MLA backward."""
+    if not IS_SM100:
+        pytest.skip()
+    torch.random.manual_seed(0)
+    device, dtype = "cuda", torch.bfloat16
+    seqlen_q, seqlen_k, nheads = 1, 128, 24
+    q = torch.randn(seqlen_q, nheads, 64, device=device, dtype=dtype, requires_grad=True)
+    k = torch.randn(seqlen_k, 1, 64, device=device, dtype=dtype, requires_grad=True)
+    v = torch.randn(seqlen_k, 1, 512, device=device, dtype=dtype, requires_grad=True)
+    qv = torch.randn(seqlen_q, nheads, 512, device=device, dtype=dtype, requires_grad=True)
+    indices = torch.arange(seqlen_k, device=device, dtype=torch.int32)[None]
+    if varlen:
+        out, _ = flash_attn_varlen_func(
+            q, k, v, qv=qv, gather_kv_indices=indices,
+            cu_seqlens_q=torch.tensor([0, seqlen_q], device=device, dtype=torch.int32),
+            cu_seqlens_k=torch.tensor([0, seqlen_k], device=device, dtype=torch.int32),
+            max_seqlen_q=seqlen_q, max_seqlen_k=seqlen_k,
+            pack_gqa=True, deterministic=deterministic,
+        )
+    else:
+        out, _ = flash_attn_func(
+            q[None], k[None], v[None], qv=qv[None], gather_kv_indices=indices[None],
+            pack_gqa=True, deterministic=deterministic,
+        )
+    g = torch.randn_like(out)
+    if deterministic:
+        with pytest.raises(
+            AssertionError, match="^sparse MLA bwd: deterministic mode not yet supported$"
+        ):
+            torch.autograd.grad(out, (q, k, v, qv), g)
+        return
+
+    grads = torch.autograd.grad(out, (q, k, v, qv), g)
+    if is_fake_mode():
+        return
+
+    assert torch.isfinite(out).all()
+    for grad in grads:
+        assert torch.isfinite(grad).all()
+        assert (grad != 0).any()
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("recompute_p", [False, True])
 @pytest.mark.parametrize("varlen", [False, True])
@@ -3769,3 +3864,27 @@ def test_flash_attn_mla_cache_separates_kv_head_counts(head_counts, monkeypatch)
         probabilities = torch.softmax(scores / math.sqrt(64 + 512), dim=-1)
         reference = torch.einsum("bhqk,bkhd->bqhd", probabilities, v_expanded)
         torch.testing.assert_close(out.float(), reference, atol=0.04, rtol=0.04)
+
+
+@pytest.mark.parametrize("mla_1cta", ["0", "1"], ids=["2cta", "1cta"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_mla_runs_from_disk_cache(mla_1cta, monkeypatch, tmp_path):
+    """A kernel loaded from the persistent cache must accept the same call as a fresh one.
+
+    The loaded function has no Python signature, so it cannot fill in default arguments:
+    the interface has to pass every kernel argument.
+    """
+    if not (IS_SM100 or IS_SM110):
+        pytest.skip()
+    monkeypatch.setenv("FLASH_ATTENTION_MLA_1CTA", mla_1cta)
+    torch.manual_seed(0)
+    qv = torch.randn(1, 2, 64, 512, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(1, 17, 1, 512, device="cuda", dtype=torch.bfloat16)
+    outputs = []
+    for _ in range(2):  # compile and export, then load with an empty in-memory cache
+        monkeypatch.setattr(_flash_attn_fwd, "compile_cache", JITPersistentCache(tmp_path))
+        outputs.append(_flash_attn_fwd(None, None, v, qv=qv, num_splits=1)[0])
+    assert len(list(tmp_path.glob("*.o"))) == 1
+    if is_fake_mode():
+        return
+    torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)

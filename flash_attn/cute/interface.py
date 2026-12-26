@@ -8,7 +8,7 @@ import operator
 import warnings
 from dataclasses import replace
 from functools import lru_cache
-from typing import Callable, NamedTuple, Optional, Tuple
+from typing import Callable, Literal, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -23,10 +23,12 @@ from flash_attn.cute.testing import is_fake_mode
 from flash_attn.cute.config import (
     BwdConfig,
     BwdHeuristicInputs,
+    DEFAULT_MAX_SPLITKV_PARTIAL_BYTES,
     FwdConfig,
     FwdHeuristicInputs,
     MlaFwdConfig,
     MlaFwdHeuristicInputs,
+    PvNormalizer,
     bwd_q_subtile_factor,
     bwd_selection_reads_num_sms,
     config_kv_subtile_factor,
@@ -64,6 +66,10 @@ from flash_attn.cute.flash_fwd import FlashAttentionForwardSm80
 from flash_attn.cute.flash_fwd_sm90 import FlashAttentionForwardSm90
 from flash_attn.cute.flash_fwd_sm100 import FlashAttentionForwardSm100, DescaleTensors
 from flash_attn.cute.flash_fwd_sm120 import FlashAttentionForwardSm120
+from flash_attn.cute.flash_fwd_hd512_sm120 import (
+    FlashAttentionDecodeHd512Sm120,
+    FlashAttentionForwardHd512Sm120,
+)
 from flash_attn.cute.flash_bwd_preprocess import FlashAttentionBackwardPreprocess, PackGQA
 from flash_attn.cute.flash_bwd import FlashAttentionBackwardSm80
 from flash_attn.cute.flash_bwd_sm90 import FlashAttentionBackwardSm90
@@ -81,6 +87,7 @@ from flash_attn.cute.tile_scheduler import DynamicPersistentVarlenScheduler
 from flash_attn.cute.cu_blocks_kernel import CuSeqlensToBlocksKernel, CuBlocksToBatchKernel
 from flash_attn.cute.flash_fwd_mla_1cta_sm100 import FlashAttentionMLAForward1CtaSm100
 from flash_attn.cute.flash_fwd_mla_1cta_kb64_sm100 import FlashAttentionMLAForward1CtaKb64Sm100
+from flash_attn.cute.flash_fwd_hd512_sm100 import FlashAttentionForwardHd512Sm100
 from flash_attn.cute.flash_bwd_mla_sm100 import FlashAttentionSparseMLABackwardSm100
 from flash_attn.cute.flash_bwd_mla_dq_dqv_sm100 import dQdQvGemmKernel
 from flash_attn.cute.flash_bwd_mla_dq_dqv_sm100_h64 import dQdQvGemmKernelH64
@@ -134,7 +141,7 @@ def _get_device_arch():
 def _validate_head_dims(head_dim: int, head_dim_v: int, compute_capability: int, alignment: int) -> None:
     """Validate head dimension constraints based on compute capability."""
     is_deepseek_shape = head_dim == 192 and head_dim_v == 128
-    is_deepseek_mla_absorbed_shape = (head_dim == 64 or head_dim == head_dim_v) and head_dim_v == 512
+    is_deepseek_mla_absorbed_shape = (head_dim in (64, 128) or head_dim == head_dim_v) and head_dim_v == 512
     is_hdim256_shape = head_dim == 256 and head_dim_v == 256
     is_standard_range = 8 <= head_dim <= 128 and 8 <= head_dim_v <= 128
 
@@ -180,8 +187,9 @@ def _get_fwd_inputs(
     """Build FwdHeuristicInputs; shared by _get_fwd_config and get_scheduler_metadata.
 
     Derived here: the dtype string, the tile_mn / num_splits requests (num_splits < 1 means
-    automatic), and the 2CTA / S ping-pong / SM100 backend environment knobs. MLA has no SwapAB
-    kernel, so it passes read_sm100_backend=False and never parses FLASH_ATTENTION_SM100_BACKEND.
+    automatic), and the 2CTA / S ping-pong / SM100 backend / SplitKV partial-memory cap env
+    knobs. MLA has no SwapAB kernel, so it passes read_sm100_backend=False and never parses
+    FLASH_ATTENTION_SM100_BACKEND.
     Callers pass every other FwdHeuristicInputs field in **fields as host values: device_arch,
     num_sms, head dims and counts, batch and token totals, host sequence bounds, and feature bits.
     """
@@ -194,6 +202,9 @@ def _get_fwd_inputs(
         disable_2cta=utils._get_disable_2cta_default(is_fwd=True),
         disable_s_ping_pong=utils._get_disable_s_ping_pong_default(),
         requested_use_swapab=utils._get_sm100_backend_override() if read_sm100_backend else None,
+        max_splitkv_partial_bytes=utils._get_max_splitkv_partial_bytes_override(
+            DEFAULT_MAX_SPLITKV_PARTIAL_BYTES
+        ),
     )
 
 
@@ -267,8 +278,10 @@ def fwd_codegen_config(config: FwdConfig | MlaFwdConfig) -> FwdConfig | MlaFwdCo
 
     The MLA kernels take neither tile_m nor q_stage; they size only the 1CTA split choice.
     """
-    codegen = replace(config, num_splits=min(config.num_splits, 2))
-    return replace(codegen, tile_m=0, q_stage=0) if isinstance(config, MlaFwdConfig) else codegen
+    num_splits = min(config.num_splits, 2)
+    if isinstance(config, MlaFwdConfig):
+        return replace(config, num_splits=num_splits, tile_m=0, q_stage=0)
+    return replace(config, num_splits=num_splits, use_dynamic_varlen=False)
 
 
 def _resolve_causal_local_window(causal, window_size_left, window_size_right, mask_mod=None):
@@ -278,9 +291,10 @@ def _resolve_causal_local_window(causal, window_size_left, window_size_right, ma
     """
     if mask_mod is not None:
         return False, False, window_size_left, window_size_right
-    if window_size_left is not None and window_size_left < 0:
+    # Only None or -1 means unbounded, per side; any other negative side is an offset.
+    if window_size_left == -1:
         window_size_left = None
-    if window_size_right is not None and window_size_right < 0:
+    if window_size_right == -1:
         window_size_right = None
     if causal:
         window_size_right = 0
@@ -299,14 +313,15 @@ def _clamp_local_window(local, window_size_left, window_size_right, max_seqlen_q
     """Clamp each local window side to the longest sequence it can see.
 
     A left side of at least seqlen_k - 1, or a right side of at least seqlen_q - 1, masks nothing,
+    and a left side of at most -seqlen_q, or a right side of at most -seqlen_k, masks every key,
     so clamping keeps the result. The kernels add the sides to positions in 32 bits
-    (block_info.py, mask.py), so an unclamped huge side such as 2**31 - 1 would wrap.
+    (block_info.py, mask.py), so an unclamped huge side such as 2**31 - 1 or -2**31 would wrap.
     """
     if local:
         if window_size_left is not None:
-            window_size_left = min(window_size_left, max_seqlen_k)
+            window_size_left = max(min(window_size_left, max_seqlen_k), -max_seqlen_q)
         if window_size_right is not None:
-            window_size_right = min(window_size_right, max_seqlen_q)
+            window_size_right = max(min(window_size_right, max_seqlen_q), -max_seqlen_k)
     return window_size_left, window_size_right
 
 
@@ -461,12 +476,20 @@ class BlockScales(NamedTuple):
     v_bf16: the original BF16 V (same shape as V), required exactly for causal native PV.
        A V scale is shared by 32 keys, so KV blocks on a query tile's diagonal use BF16 P
        and v_bf16 instead of the quantized V to keep future keys out of earlier rows.
+    pv_normalizer: the sum that normalizes native PV's O (requires v).
+      - "rounded_p" (default): the sum of the rounded P consumed by PV.
+      - "fp32": the FP32 sum before rounding P. It skips the rounded-P row sum but can
+        differ from the sum of P consumed by PV.
+    Both bias P by 2^8 and update the running row max at every step. LSE always uses the
+    FP32 sum. Causal diagonal blocks use BF16 P and v_bf16; other native PV blocks use E4M3 P
+    and MXFP8 V.
     """
 
     q: torch.Tensor
     k: torch.Tensor
     v: torch.Tensor | None = None
     v_bf16: torch.Tensor | None = None
+    pv_normalizer: Literal["rounded_p", "fp32"] = "rounded_p"
 
 
 def _check_shared_kv_scales(scales) -> None:
@@ -539,10 +562,16 @@ def _validate_block_scales(
 
     layout_inputs groups unsupported varlen, paged, and block-sparse inputs.
     pv_unsupported groups sinks, modifiers, and auxiliary data rejected by native PV.
-    Causal native PV requires scales.v_bf16.
+    Causal native PV requires scales.v_bf16; scales.pv_normalizer applies to native PV only.
     """
     pv = scales.v is not None
     v_bf16 = scales.v_bf16
+    if scales.pv_normalizer not in ("rounded_p", "fp32"):
+        raise ValueError(
+            f'BlockScales.pv_normalizer must be "rounded_p" or "fp32", got {scales.pv_normalizer!r}'
+        )
+    if scales.pv_normalizer != "rounded_p" and not pv:
+        raise ValueError("pv_normalizer requires native MXFP8 PV (scales.v)")
     if v_bf16 is not None and not pv:
         raise ValueError("v_bf16 requires native MXFP8 PV (scales.v)")
     mode = "Native MXFP8 PV" if pv else "QK MXFP8"
@@ -738,6 +767,7 @@ def _flash_attn_fwd(
         (block_scales.q, block_scales.k, block_scales.v) if qk_blockscaled else (None, None, None)
     )
     v_bf16 = block_scales.v_bf16 if qk_blockscaled else None
+    pv_normalizer = block_scales.pv_normalizer if qk_blockscaled else "rounded_p"
     if cu_seqlens_k is None:
         if page_table is None:
             assert k is None or k.shape == (batch_size, seqlen_k, num_head_kv, head_dim)
@@ -811,6 +841,11 @@ def _flash_attn_fwd(
     alignment = 16 // v.element_size()
     if arch // 10 not in [8, 12]:
         _validate_head_dims(head_dim, head_dim_v, arch // 10, alignment)
+        if qv is None and head_dim_v == 512 and head_dim != head_dim_v:
+            raise ValueError(
+                f"Asymmetric head_dim={head_dim}, head_dim_v=512 requires qv (MLA); "
+                "for standard K!=V attention use head_dim == head_dim_v == 512"
+            )
     if softmax_scale is None:
         softmax_scale = (
             1.0 / math.sqrt(head_dim) if qv is None or q is None
@@ -918,7 +953,12 @@ def _flash_attn_fwd(
     if cu_seqlens_k is None and seqused_k is None:
         min_seqlen_k = seqlen_k
     if qv is not None:
-        assert arch // 10 in [10, 11], "only support Blackwell arch with qv"
+        assert arch // 10 in [10, 11] or (
+            arch // 10 == 12 and head_dim == 128 and head_dim_v == 512
+        ), (
+            f"qv (MLA) requires SM100/SM110 or SM120 with (head_dim, head_dim_v)=(128, 512), "
+            f"got SM{arch} with ({head_dim}, {head_dim_v})"
+        )
     num_sms = get_num_sms_for_selection(device.index, arch)
     auto_splits = config is None and num_splits < 1
     config, inputs = _get_fwd_config(
@@ -943,6 +983,7 @@ def _flash_attn_fwd(
         requires_grad=requires_grad or any(t.requires_grad for t in aux_tensors or ()),
         has_aux_scalars=aux_scalars is not None,
         mxfp8_path="pv" if pv_blockscaled else "qk" if qk_blockscaled else None,
+        pv_normalizer=PvNormalizer(pv_normalizer),
         mla=None if qv is None else dict(
             is_topk_gather=gather_kv_indices is not None,
             gather_bwd_recompute_p=gather_bwd_recompute_p,
@@ -956,7 +997,23 @@ def _flash_attn_fwd(
     mla_1cta = mla_kernel in ("1cta", "1cta_kb64")
     mla_1cta_kb64 = mla_kernel == "1cta_kb64"
     use_swapab = mla_kernel is None and config.use_swapab
-    prepare_split_metadata = mla_kernel is None and needs_split_metadata(config, inputs)
+    use_hd512 = arch // 10 in [10, 11] and qv is None and head_dim == 512 and head_dim_v == 512
+    if use_hd512:
+        if requires_grad:
+            raise ValueError("SM100 hd512 backward is not supported yet (forward-only)")
+        if softcap is not None or score_mod is not None:
+            raise ValueError("SM100 hd512 does not yet support score_mod or softcap")
+        if local:
+            raise ValueError("SM100 hd512 does not yet support local sliding window; use mask_mod")
+    use_hd512_2cta = use_hd512 and config.use_2cta_instrs
+    use_sm120_hd512 = arch // 10 == 12 and qv is None and head_dim == 512 and head_dim_v == 512
+    use_sm120_hd512_mla = arch // 10 == 12 and qv is not None and head_dim == 128 and head_dim_v == 512
+    if use_sm120_hd512 or use_sm120_hd512_mla:
+        if requires_grad:
+            raise ValueError("SM120 hd512 backward is not supported yet (forward-only)")
+    prepare_split_metadata = (
+        mla_kernel is None and not use_sm120_hd512 and needs_split_metadata(config, inputs)
+    )
     use_dynamic_varlen = (
         mla_kernel is None and config.use_dynamic_varlen and scheduler_metadata is None
     )
@@ -972,7 +1029,9 @@ def _flash_attn_fwd(
             else ((batch_size, num_head, seqlen_q) if cu_seqlens_q is None else (num_head, total_q))
         )
         lse_partial = torch.empty(num_splits, *lse_partial_shape, dtype=torch.float32, device=device)
-        lse_partial_kernel = lse_partial if qv is None else lse_partial.transpose(-1, -2)
+        lse_partial_kernel = (
+            lse_partial if (qv is None or use_sm120_hd512_mla) else lse_partial.transpose(-1, -2)
+        )
 
     if softcap is not None:
         assert score_mod is None, "softcap and score_mod cannot be used together"
@@ -1030,7 +1089,7 @@ def _flash_attn_fwd(
         assert q is None or qv.shape[:-1] == q.shape[:-1]
         assert qv.shape[-1] == head_dim_v
         assert head_dim_v == 512
-        assert q is None or head_dim == 64
+        assert q is None or head_dim in (64, 128)
         assert not local, "local not yet supported with qv"
         # validate_mla_fwd_config keeps descales, fp8 and split kv on the 1CTA kernel.
         assert softcap is None
@@ -1120,7 +1179,13 @@ def _flash_attn_fwd(
             **(SWAPAB.split_policy(head_dim) if use_swapab else {}),
         )
 
-    has_scheduler_metadata = scheduler_metadata is not None and not disable_scheduler_metadata
+    # The hd512 kernels run num_splits splits of every tile in batch order, so the combine must not
+    # see a caller's per-batch split counts or batch order.
+    has_scheduler_metadata = (
+        scheduler_metadata is not None
+        and not disable_scheduler_metadata
+        and not (use_hd512 or use_sm120_hd512 or use_sm120_hd512_mla)
+    )
     if has_scheduler_metadata:
         num_m_blocks = scheduler_metadata.num_m_blocks_ptr
         num_splits_dynamic = scheduler_metadata.num_splits_dynamic_ptr
@@ -1226,7 +1291,7 @@ def _flash_attn_fwd(
 
     paged_kv_tma = (
         None if page_table is None
-        else page_size % 64 == 0 if mla_1cta_kb64
+        else page_size % 64 == 0 if (mla_1cta_kb64 or (use_hd512 and not use_hd512_2cta))
         else page_size == config.tile_n
     )
 
@@ -1246,9 +1311,10 @@ def _flash_attn_fwd(
         else:
             n_batch, n_q_rows = q.shape[0], q.shape[0] * q.shape[1] * q_mult
         # The varlen schedulers pad every batch by up to one (cluster, Q-stage) tile:
-        # grid_x = (rows + batch * (c * T - 1)) // T <= rows // tile_m + 2 * batch for c <= 2,
-        # T >= tile_m. Persistent grids are at most a cluster-rounded SM count.
-        m_blocks_bound = n_q_rows // config.tile_m + 2 * n_batch + 1
+        # grid_x = (rows + batch * (c * T - 1)) // T <= rows // cta_tile_m + 2 * batch for c <= 2,
+        # T >= cta_tile_m. Persistent grids are at most a cluster-rounded SM count.
+        cta_tile_m = config.tile_m // 2 if use_hd512_2cta else config.tile_m
+        m_blocks_bound = n_q_rows // cta_tile_m + 2 * n_batch + 1
         n_heads_sched = num_head_kv if q_mult > 1 else num_head
         n_ctas = max(m_blocks_bound * n_heads_sched * num_splits, 2 * num_sms) + 8
         tensormap_workspace = torch.empty((n_ctas, 16), dtype=torch.int64, device=q.device)
@@ -1258,14 +1324,14 @@ def _flash_attn_fwd(
         # below: a routed call and one passing its own semaphore share a kernel when their
         # configs otherwise match (the route keeps the unrouted exp2 emulation, so SM100 hd256
         # can differ).
-        replace(fwd_codegen_config(config), use_dynamic_varlen=False)
-        if isinstance(config, FwdConfig)
-        else fwd_codegen_config(config),
+        fwd_codegen_config(config),
         dtype,
         head_dim,
         head_dim_v,
         qhead_per_kvhead,  # the real count; MLA head padding follows from the key
-        num_head_kv if qv is not None else None,  # MLA kernels specialize on nheads_kv
+        # MLA (qv) kernels specialize on nheads_kv; hd512 takes it dynamically so PTX is identical
+        # across KV head counts.
+        num_head_kv if qv is not None else None,
         causal,
         score_mod_hash,
         mask_mod_hash,
@@ -1317,7 +1383,7 @@ def _flash_attn_fwd(
 
     if qk_blockscaled:
         compile_key += ("mxfp8_qk", v.dtype, pv_blockscaled,
-                        get_broadcast_dims(v_bf16) if v_bf16 is not None else None)
+                        get_broadcast_dims(v_bf16) if v_bf16 is not None else None, pv_normalizer)
 
     if _needs_compile(_flash_attn_fwd.compile_cache, compile_key):
         current_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
@@ -1350,7 +1416,7 @@ def _flash_attn_fwd(
             # MLA: the transposed lse_partial view, whose seqlen mode is the contiguous one
             lse_tensor = (
                 to_cute_tensor(lse_partial, assumed_align=4)
-                if qv is None
+                if (qv is None or use_sm120_hd512_mla)
                 else to_cute_tensor(
                     lse_partial_kernel, assumed_align=4,
                     leading_dim=lse_partial_kernel.ndim - 2,
@@ -1512,15 +1578,55 @@ def _flash_attn_fwd(
                         has_seqused_q=seqused_q is not None,
                         has_cu_seqlens_q=cu_seqlens_q is not None,
                         disable_bitmask=disable_sparse_kv_bitmask,
+                        hdim=head_dim,
+                        hdimv=head_dim_v,
                         has_qk=has_qk,
                         rescale_threshold=mla_fwd_rescale_threshold,
                         use_clc_scheduler=config.use_clc_scheduler,
                     )
+            elif use_hd512_2cta:
+                fa_fwd = FlashAttentionMLAForwardSm100(
+                    is_causal=causal,
+                    use_cpasync_load_KV=(paged_kv_tma is False),
+                    topk_length=0,
+                    is_topk_gather=False,
+                    pack_gqa=config.pack_gqa,
+                    qhead_per_kvhead=qhead_per_kvhead,
+                    nheads_kv=num_head_kv,
+                    has_seqused_q=seqused_q is not None,
+                    has_cu_seqlens_q=cu_seqlens_q is not None,
+                    disable_bitmask=True,
+                    has_qk=False,
+                    rescale_threshold=mla_fwd_rescale_threshold,
+                    use_clc_scheduler=config.use_clc_scheduler,
+                    separate_kv=True,
+                    mask_mod=mask_mod,
+                )
+            elif use_hd512:
+                fa_fwd = FlashAttentionForwardHd512Sm100(
+                    is_causal=causal,
+                    qhead_per_kvhead=qhead_per_kvhead,
+                    nheads_kv=num_head_kv,
+                    hdim=head_dim,
+                    hdimv=head_dim_v,
+                    pack_gqa=config.pack_gqa,
+                    use_clc_scheduler=config.use_clc_scheduler,
+                    has_seqused_q=seqused_q is not None,
+                    has_cu_seqlens_q=cu_seqlens_q is not None,
+                    is_split_kv=is_split_kv,
+                    paged_kv_tma=paged_kv_tma,
+                    mask_mod=mask_mod,
+                )
             else:
                 fwd_cls = FlashAttentionForwardSm100
                 # SwapAB never runs block scales (config.SWAPAB.rejection).
                 mxfp8_kwargs = (
-                    dict(qk_blockscaled=True, pv_blockscaled=pv_blockscaled) if qk_blockscaled else {}
+                    dict(
+                        qk_blockscaled=True, pv_blockscaled=pv_blockscaled,
+                        pv_normalizer=pv_normalizer,
+                    )
+                    if qk_blockscaled
+                    else {}
                 )
                 if use_swapab:
                     from flash_attn.cute.flash_fwd_decode_sm100 import FlashAttentionForwardSm100SwapAB
@@ -1544,32 +1650,107 @@ def _flash_attn_fwd(
                     **mxfp8_kwargs,
                 )
         elif arch // 10 == 12:
-            # SM120 (Blackwell GeForce / DGX Spark): uses SM80 MMA with SM120 SMEM capacity
-            fa_fwd = FlashAttentionForwardSm120(
-                dtype,
-                head_dim,
-                head_dim_v,
-                qhead_per_kvhead,
-                is_causal=causal,
-                is_local=local,
-                pack_gqa=config.pack_gqa,
-                tile_m=config.tile_m,
-                tile_n=config.tile_n,
-                num_stages=1,
-                num_threads=128,
-                Q_in_regs=False,
-                score_mod=score_mod,
-                mask_mod=mask_mod,
-                has_aux_tensors=aux_tensors is not None,
-                q_subtile_factor=q_subtile_factor,
-                kv_subtile_factor=kv_subtile_factor,
-            )
+            if use_sm120_hd512_mla:
+                fa_fwd = FlashAttentionDecodeHd512Sm120(
+                    dtype,
+                    head_dim=head_dim,
+                    head_dim_v=head_dim_v,
+                    qhead_per_kvhead=qhead_per_kvhead,
+                    is_causal=causal,
+                    pack_gqa=config.pack_gqa,
+                    is_split_kv=is_split_kv,
+                    has_qv=True,
+                    mask_mod=mask_mod,
+                )
+            elif use_sm120_hd512 and config.tile_m == 16:
+                fa_fwd = FlashAttentionDecodeHd512Sm120(
+                    dtype,
+                    head_dim=head_dim,
+                    head_dim_v=head_dim_v,
+                    qhead_per_kvhead=qhead_per_kvhead,
+                    is_causal=causal,
+                    pack_gqa=config.pack_gqa,
+                    is_split_kv=is_split_kv,
+                    has_qv=False,
+                    mask_mod=mask_mod,
+                )
+            elif use_sm120_hd512:
+                fa_fwd = FlashAttentionForwardHd512Sm120(
+                    dtype,
+                    head_dim=head_dim,
+                    head_dim_v=head_dim_v,
+                    qhead_per_kvhead=qhead_per_kvhead,
+                    is_causal=causal,
+                    pack_gqa=config.pack_gqa,
+                    is_split_kv=is_split_kv,
+                    mask_mod=mask_mod,
+                )
+            else:
+                # SM120 (Blackwell GeForce / DGX Spark): uses SM80 MMA with SM120 SMEM capacity
+                fa_fwd = FlashAttentionForwardSm120(
+                    dtype,
+                    head_dim,
+                    head_dim_v,
+                    qhead_per_kvhead,
+                    is_causal=causal,
+                    is_local=local,
+                    pack_gqa=config.pack_gqa,
+                    tile_m=config.tile_m,
+                    tile_n=config.tile_n,
+                    num_stages=1,
+                    num_threads=128,
+                    Q_in_regs=False,
+                    score_mod=score_mod,
+                    mask_mod=mask_mod,
+                    has_aux_tensors=aux_tensors is not None,
+                    q_subtile_factor=q_subtile_factor,
+                    kv_subtile_factor=kv_subtile_factor,
+                )
         else:
             raise ValueError(
                 f"Unsupported compute capability: {arch}. Supported: 8.x, 9.x, 10.x, 11.x, 12.x"
             )
         # TODO: check @can_implement
-        if qv is not None:
+        if use_sm120_hd512_mla or (use_sm120_hd512 and config.tile_m == 16):
+            _flash_attn_fwd.compile_cache[compile_key] = cute.compile(
+                fa_fwd,
+                q_tensor,
+                k_tensor,
+                v_tensor,
+                o_tensor,
+                lse_tensor,
+                softmax_scale,
+                qv_tensor if use_sm120_hd512_mla else None,
+                cu_seqlens_q_tensor,
+                cu_seqlens_k_tensor,
+                seqused_q_tensor,
+                seqused_k_tensor,
+                page_table_tensor,
+                learnable_sink_tensor,
+                AuxData(cute_aux_tensors, aux_scalars),
+                stream=current_stream,
+                options=_compile_options(fa_fwd.ptxas_options),
+            )
+        elif use_sm120_hd512:
+            _flash_attn_fwd.compile_cache[compile_key] = cute.compile(
+                fa_fwd,
+                q_tensor,
+                k_tensor,
+                v_tensor,
+                o_tensor,
+                lse_tensor,
+                softmax_scale,
+                cu_seqlens_q_tensor,
+                cu_seqlens_k_tensor,
+                seqused_q_tensor,
+                seqused_k_tensor,
+                page_table_tensor,
+                learnable_sink_tensor,
+                AuxData(cute_aux_tensors, aux_scalars),
+                stream=current_stream,
+                options=_compile_options(fa_fwd.ptxas_options),
+            )
+        elif qv is not None:
             _flash_attn_fwd.compile_cache[compile_key] = cute.compile(
                 fa_fwd,
                 q_tensor,
@@ -1592,6 +1773,54 @@ def _flash_attn_fwd(
                 window_size_right,
                 learnable_sink=learnable_sink_tensor,
                 mOlo=o_lo_tensor,
+                stream=current_stream,
+                options=_compile_options(fa_fwd.ptxas_options),
+            )
+        elif use_hd512_2cta:
+            _flash_attn_fwd.compile_cache[compile_key] = cute.compile(
+                fa_fwd,
+                None,
+                q_tensor,
+                k_tensor,
+                v_tensor,
+                o_tensor,
+                lse_tensor,
+                softmax_scale,
+                None,
+                None,
+                cu_seqlens_q_tensor,
+                cu_seqlens_k_tensor,
+                seqused_q_tensor,
+                seqused_k_tensor,
+                None,
+                page_table_tensor,
+                None,
+                window_size_left,
+                window_size_right,
+                learnable_sink=learnable_sink_tensor,
+                mOlo=None,
+                aux_data=AuxData(cute_aux_tensors, aux_scalars),
+                tensormap_workspace=tensormap_workspace_tensor,
+                stream=current_stream,
+                options=_compile_options(fa_fwd.ptxas_options),
+            )
+        elif use_hd512:
+            _flash_attn_fwd.compile_cache[compile_key] = cute.compile(
+                fa_fwd,
+                q_tensor,
+                k_tensor,
+                v_tensor,
+                o_tensor,
+                lse_tensor,
+                softmax_scale,
+                cu_seqlens_q_tensor,
+                cu_seqlens_k_tensor,
+                seqused_q_tensor,
+                seqused_k_tensor,
+                page_table_tensor,
+                learnable_sink_tensor,
+                AuxData(cute_aux_tensors, aux_scalars),
+                tensormap_workspace_tensor,
                 stream=current_stream,
                 options=_compile_options(fa_fwd.ptxas_options),
             )
@@ -1652,7 +1881,7 @@ def _flash_attn_fwd(
 
     if not fake_mode:
         q_call, k_call, v_call, qv_call = [
-            t.detach() if t is not None else None
+            t.detach() if t is not None and t.requires_grad else t
             for t in (q, k, v, qv)
         ]
         if qk_blockscaled:
@@ -1664,13 +1893,46 @@ def _flash_attn_fwd(
                 for t in (q_call, k_call, v_call, qv_call)
             ]
         descale_tensors = DescaleTensors(*descales) if has_descale else None
-        if qv is not None:
+        if use_sm120_hd512_mla or (use_sm120_hd512 and config.tile_m == 16):
+            _flash_attn_fwd.compile_cache[compile_key](
+                q_call,
+                k_call,
+                v_call,
+                out.detach() if not is_split_kv else out_partial,
+                lse_partial_kernel if is_split_kv else lse,
+                softmax_scale,
+                qv if use_sm120_hd512_mla else None,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                seqused_q,
+                seqused_k,
+                page_table,
+                learnable_sink,
+                AuxData(aux_tensors, aux_scalars),
+            )
+        elif use_sm120_hd512:
+            _flash_attn_fwd.compile_cache[compile_key](
+                q_call,
+                k_call,
+                v_call,
+                out.detach() if not is_split_kv else out_partial,
+                lse_partial_kernel if is_split_kv else lse,
+                softmax_scale,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                seqused_q,
+                seqused_k,
+                page_table,
+                learnable_sink,
+                AuxData(aux_tensors, aux_scalars),
+            )
+        elif qv is not None:
             _flash_attn_fwd.compile_cache[compile_key](
                 q_call,
                 qv_call,
                 k_call,
                 v_call,
-                out.detach() if not is_split_kv else out_partial,
+                (out.detach() if out.requires_grad else out) if not is_split_kv else out_partial,
                 lse_partial_kernel if is_split_kv else lse,
                 softmax_scale,
                 p,
@@ -1686,13 +1948,58 @@ def _flash_attn_fwd(
                 window_size_right,
                 learnable_sink,
                 o_lo,
+                # The 2CTA kernel also takes aux_data and tensormap_workspace. Pass them: a kernel
+                # loaded from the disk cache has no default arguments.
+                *(() if mla_1cta else (AuxData(), None)),
+            )
+        elif use_hd512_2cta:
+            _flash_attn_fwd.compile_cache[compile_key](
+                None,
+                q_call,
+                k_call,
+                v_call,
+                out.detach(),
+                lse,
+                softmax_scale,
+                None,
+                None,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                seqused_q,
+                seqused_k,
+                None,
+                page_table,
+                None,
+                window_size_left,
+                window_size_right,
+                learnable_sink,
+                None,
+                AuxData(aux_tensors, aux_scalars),
+                tensormap_workspace,
+            )
+        elif use_hd512:
+            _flash_attn_fwd.compile_cache[compile_key](
+                q_call,
+                k_call,
+                v_call,
+                out.detach() if not is_split_kv else out_partial,
+                lse_partial if is_split_kv else lse,
+                softmax_scale,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                seqused_q,
+                seqused_k,
+                page_table,
+                learnable_sink,
+                AuxData(aux_tensors, aux_scalars),
+                tensormap_workspace,
             )
         else:
             call_args = [
                 q_call,
                 k_call,
                 v_call,
-                out.detach() if not is_split_kv else out_partial,
+                (out.detach() if out.requires_grad else out) if not is_split_kv else out_partial,
                 lse_partial if is_split_kv else lse,
                 softmax_scale,
                 cu_seqlens_q,
@@ -2179,7 +2486,7 @@ def _flash_attn_bwd(
 
     window_size = [window_size_left, window_size_right]
     causal, local, window_size_left, window_size_right = _resolve_causal_local_window(
-        causal, window_size_left, window_size_right
+        causal, window_size_left, window_size_right, mask_mod
     )
 
     if arch // 10 == 12:
@@ -3478,9 +3785,35 @@ def _sparse_mla_dk(
 _sparse_mla_dk.compile_cache = get_jit_cache("dk_gemm")
 
 
-def _check_sparse_backward(use_block_sparsity):
-    if use_block_sparsity and _get_device_arch() // 10 in (8, 12):
+def _check_sparse_backward(
+    has_fwd_metadata: bool,
+    mask_mod: Optional[Callable],
+    *,
+    has_bwd_metadata: bool = False,
+    is_varlen: bool = False,
+):
+    if not (has_fwd_metadata or has_bwd_metadata):
+        return
+    if _get_device_arch() // 10 in (8, 12):
         raise NotImplementedError("SM8x/SM12x block sparsity supports forward only")
+    if mask_mod is not None or has_fwd_metadata == has_bwd_metadata:
+        return
+    if is_varlen:
+        raise ValueError(
+            "Varlen block-sparse backward requires a mask_mod that describes the "
+            "complete sparse attention mask applied in forward"
+        )
+    if has_fwd_metadata:
+        raise ValueError(
+            "Block-sparse backward with forward-only block_sparse_tensors requires "
+            "matching block_sparse_tensors_bwd or a mask_mod that describes the "
+            "complete sparse attention mask"
+        )
+    raise ValueError(
+        "Block-sparse backward with backward-only block_sparse_tensors_bwd requires "
+        "matching block_sparse_tensors or a mask_mod that describes the "
+        "complete sparse attention mask"
+    )
 
 
 class FlashAttnFunc(torch.autograd.Function):
@@ -3514,7 +3847,7 @@ class FlashAttnFunc(torch.autograd.Function):
         scales: TensorwiseScales | BlockScales | None = None,
     ):
         aux_scalars = tuple(aux_scalars) if aux_scalars else None
-        shared_kv = k is v
+        shared_kv = k is v and _get_device_arch() // 10 != 12
         if shared_kv and v.shape[-1] == 512:
             _check_shared_kv_scales(scales)
             # specialize MLA attention formula
@@ -3567,7 +3900,11 @@ class FlashAttnFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dout, dlse):
-        _check_sparse_backward(ctx.use_block_sparsity)
+        _check_sparse_backward(
+            ctx.use_block_sparsity,
+            ctx.mask_mod,
+            has_bwd_metadata=ctx.block_sparse_tensors_bwd is not None,
+        )
         q, k, v, qv, out, lse, p, row_max, o_lo, gather_kv_indices, learnable_sink, *aux = ctx.saved_tensors
         aux_tensors = aux if aux else None
         if not ctx.return_lse:
@@ -3589,6 +3926,7 @@ class FlashAttnFunc(torch.autograd.Function):
                 learnable_sink=learnable_sink,
                 softmax_scale=ctx.softmax_scale,
                 causal=ctx.causal,
+                deterministic=ctx.deterministic,
                 recompute_p=ctx.gather_bwd_recompute_p,
                 token_chunk=ctx.gather_bwd_token_chunk,
                 o_lo=o_lo,
@@ -3669,7 +4007,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         scales: TensorwiseScales | None = None,
     ):
         aux_scalars = tuple(aux_scalars) if aux_scalars else None
-        shared_kv = k is v
+        shared_kv = k is v and _get_device_arch() // 10 != 12
         if shared_kv and v.shape[-1] == 512:
             _check_shared_kv_scales(scales)
             # specialize MLA attention formula
@@ -3753,7 +4091,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dout, dlse):
-        _check_sparse_backward(ctx.use_block_sparsity)
+        _check_sparse_backward(ctx.use_block_sparsity, ctx.mask_mod, is_varlen=True)
         if ctx.paged_kv:
             raise NotImplementedError("Paged KV backward is not supported")
         q, k, v, qv, out, lse, p, row_max, o_lo, gather_kv_indices, learnable_sink, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, *aux = ctx.saved_tensors
@@ -3784,6 +4122,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 max_seqlen_q=ctx.max_seqlen_q,
                 max_seqlen_k=ctx.max_seqlen_k,
                 min_seqlen_k=ctx.min_seqlen_k,
+                deterministic=ctx.deterministic,
                 recompute_p=ctx.gather_bwd_recompute_p,
                 token_chunk=ctx.gather_bwd_token_chunk,
                 o_lo=o_lo,
@@ -3894,6 +4233,21 @@ def flash_attn_func(
 ):
     """Compute attention.
 
+    window_size: (left, right); query i attends to keys [i + sk - sq - left, i + sk - sq + right].
+        None or -1 on a side means unbounded, so (-1, 0) is causal. Any other negative value is
+        an offset, e.g. (3, -2) selects [i - 3, i - 2] for sq = sk; a window may be empty.
+        causal=True replaces the right side with 0 (it does not intersect with it).
+        A mask_mod replaces both causal and window_size, in the forward and in the backward.
+
+    block_sparse_tensors / block_sparse_tensors_bwd: in training (autograd backward),
+        supplying only one direction's block lists without a mask_mod raises ValueError
+        (including full-visibility lists or lists matching built-in causal/window masks,
+        because block lists may prune additional blocks). Supply either matched forward
+        and backward block lists or a mask_mod describing the complete sparse attention
+        mask; equivalence between block lists and mask_mod (or between paired lists) is
+        the caller's responsibility. Forward-only calls under torch.no_grad() are
+        unaffected.
+
     learnable_sink: one extra softmax logit per query head; forward-only on SM8x/SM12x.
 
     scales: dequantization scales of low-precision Q/K/V, forward-only; None for unscaled inputs
@@ -3903,6 +4257,8 @@ def flash_attn_func(
         - BlockScales(q, k, v): native MXFP8 PV with e4m3 V. v is the contiguous UE8M0 buffer
           from quantize_v_to_fp8_with_sf (MN=V channels, K=key positions, groups of 32 keys).
         - BlockScales(q, k, v, v_bf16): causal native MXFP8 PV; v_bf16 is the original BF16 V
+          (see BlockScales).
+        - BlockScales(..., pv_normalizer="fp32"): native PV normalized by the FP32 sum of P
           (see BlockScales).
         Native MXFP8 PV does not support local or modified attention.
         BlockScales return BF16 output and optional FP32 LSE, and support only dense, unsplit
@@ -3993,6 +4349,9 @@ def flash_attn_varlen_func(
 ):
     """
     Tensor arguments:
+        window_size: (left, right); per sequence, query row i attends to keys
+            [i + sk - sq - left, i + sk - sq + right]. None or -1 on a side means unbounded; any
+            other negative value is an offset (see flash_attn_func).
         learnable_sink: one extra softmax logit per query head; forward-only on SM8x/SM12x.
         q:  (total_q, nheads,   hdim)   or (batch, seqlen_q, nheads,   hdim)
         k:  (total_k, nheads_k, hdim)   or (batch, seqlen_k, nheads_k, hdim)
@@ -4005,6 +4364,11 @@ def flash_attn_varlen_func(
         block_sparse_tensors: for flattened SM8x/SM12x metadata, automatic tile selection
             supports 64- or 128-row Q blocks. For other supported sizes, pass a config
             with tile_m equal to the declared Q block size.
+            For backward with block_sparse_tensors, supply a mask_mod that describes the
+            complete sparse attention mask applied in forward (varlen backward does not
+            take backward block lists, and causal/window_size alone do not suffice because
+            block_sparse_tensors may prune additional blocks); equivalence is the caller's
+            responsibility. Forward-only calls under torch.no_grad() are unaffected.
         page_table: (batch, max_num_pages_per_seq)
     
     Return:
@@ -4182,14 +4546,21 @@ def _compile_fwd_combine(
     )
 
 
-def combine_kernel_geometry(head_dim: int, num_splits: int) -> Tuple[int, int, int]:
-    """Return the combine kernel's (tile_m, k_block_size, log_max_splits) codegen key."""
+def combine_kernel_geometry(
+    head_dim: int, num_splits: int, partial_width: int = 32
+) -> Tuple[int, int, int]:
+    """Return the combine kernel's (tile_m, k_block_size, log_max_splits) codegen key.
+
+    partial_width is the bit width of the out_partial dtype (32 for fp32, 16 for fp16 / bf16).
+    """
     # If hdim is 96 or 192, it's faster to round them to 128 or 256 respectively
     # so that kBlockM is smaller and we have more parallelism.
     k_block_size = 64 if head_dim <= 64 else 128
     # We want kBlockM to be as small as possible to maximize parallelism.
     # E.g., if hdim is 64, we want kBlockM to be 16 so that we can use 256 threads, each reading 4 elements (floats).
-    tile_m = 16 if k_block_size == 64 else 8
+    # Each thread loads 128 bits of O_partial per row, so the 256 threads cover twice as many rows
+    # of 16-bit partials: kBlockM is 32 (hdim <= 64) or 16.
+    tile_m = (16 if k_block_size == 64 else 8) * (32 // partial_width)
     # If kBlockM == 8 then the minimum number of splits is 32.
     # TODO: we can deal w this by using 128 threads instead
     log_max_splits = max(math.ceil(math.log2(num_splits)), 5 if tile_m == 8 else 4)
@@ -4251,11 +4622,12 @@ def _flash_attn_fwd_combine(
     num_head = out_partial.shape[-2]
     num_splits = out_partial.shape[0]
     assert num_splits <= 256
-    tile_m, k_block_size, log_max_splits = combine_kernel_geometry(head_dim, num_splits)
-
     # Create combine kernel configuration
     dtype = torch2cute_dtype_map[out.dtype]
     dtype_partial = torch2cute_dtype_map[out_partial.dtype]
+    tile_m, k_block_size, log_max_splits = combine_kernel_geometry(
+        head_dim, num_splits, dtype_partial.width
+    )
     compile_key = (
         _get_device_arch() if _arch is None else _arch,
         dtype,

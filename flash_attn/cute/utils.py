@@ -108,6 +108,34 @@ def _get_sm100_backend_override() -> Optional[bool]:
     return overrides[value]
 
 
+def _get_max_splitkv_partial_bytes_override(default: int) -> Optional[int]:
+    """Parse `FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES` on each call.
+
+        unset, "", or "auto" -> default
+        "0" or "none"        -> None (no cap)
+        "4294967296"         -> 4294967296 (4 GiB)
+    """
+    raw_value = os.getenv("FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES")
+    if raw_value is None:
+        return default
+
+    normalized = raw_value.strip().lower()
+    if normalized in ("", "auto"):
+        return default
+
+    if normalized == "none":
+        return None
+
+    if normalized.isascii() and normalized.isdigit():
+        parsed = int(normalized)
+        return None if parsed == 0 else parsed
+
+    raise ValueError(
+        "FLASH_ATTENTION_MAX_SPLITKV_PARTIAL_BYTES must be a positive integer, 0, none, "
+        f"or auto, got {raw_value!r}"
+    )
+
+
 # The backward env knobs below are read once per process (the backward builds its selection
 # inputs on every call); code that changes one at runtime calls its cache_clear().
 
@@ -1071,3 +1099,27 @@ def get_batch_from_cu_tensor(idx: Int32, cu_tensor: cute.Tensor) -> Int32:
             hi = mid
 
     return lo
+
+
+@dsl_user_op
+def order_after(x: Float32, dep: Float32, zero: cutlass.Int32, *, loc=None, ip=None) -> Float32:
+    """Return x bitwise unchanged with a data dependency on dep.
+
+    zero must be 0 at runtime without being provably constant to the compiler.
+    This orders dependent computation, not stores or barrier arrivals.
+    """
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Float32(x).ir_value(loc=loc, ip=ip),
+                Float32(dep).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(zero).ir_value(loc=loc, ip=ip),
+            ],
+            "{\n.reg .b32 t;\nand.b32 t, $2, $3;\nor.b32 $0, $1, t;\n}",
+            "=f,f,f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
